@@ -1,0 +1,291 @@
+# Added in this fork (2026-12-20). Licensed under the Apache License, Version 2.0,
+# like the rest of RelayVSR (see LICENSE).
+"""Stream transformer blocks' weights (and KV caches) from pinned CPU memory.
+
+Wan's 30 blocks hold 9.2 GiB of bf16 weights but run only on keyframes, so
+at high resolutions it pays to keep some of them in CPU memory: their weights
+are copied to the GPU right before each block runs, into one of two GPU
+slots, while the previous block computes (a separate CUDA stream). At 4K a
+block computes for longer than its copy takes, so streaming costs little time
+and nothing in quality: the same weights run, they only live elsewhere.
+
+The self-attention KV cache (4 frames, 11 GiB for all blocks at 4K) can go
+the same way: a block's cached keys and values are copied in with its
+weights, and the frame the block adds is copied back out after it runs.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import torch
+
+
+def _cache_argument(args, kwargs):
+    """The self_attn_cache argument of a WanTransformerBlock call."""
+    if len(args) > 5:
+        return args[5]
+    return kwargs.get("self_attn_cache")
+
+
+class BlockStreamer:
+    """Keeps the weights of ``blocks[i]`` for ``i in streamed`` in pinned CPU
+    memory and loads each into a GPU slot just before its forward; for ``i in
+    kv_streamed`` (a subset) its WanSelfAttentionKVCache storage as well.
+
+    The blocks' parameters must already be on the CPU in their final dtype
+    (one dtype per block). Each block's parameters are packed into one pinned
+    buffer, so a load is a single copy. While not loaded, a block's parameters
+    point at that pinned buffer.
+    """
+
+    def __init__(self, blocks, streamed, device, kv_streamed=()):
+        self.device = torch.device(device)
+        self.order = sorted(streamed)
+        self.kv_streamed = set(kv_streamed)
+        if not self.order:
+            raise ValueError("Nothing to stream.")
+        if not self.kv_streamed <= set(self.order):
+            raise ValueError("KV caches are streamed only for streamed blocks.")
+        self.blocks = blocks
+        self.layouts, self.host = {}, {}
+        dtype = None
+        for index in self.order:
+            params = list(blocks[index].parameters())
+            if any(p.device.type != "cpu" for p in params):
+                raise ValueError("Streamed blocks must start on the CPU.")
+            dtype = dtype or params[0].dtype
+            if any(p.dtype != dtype for p in params):
+                raise ValueError("Streamed blocks must use one dtype.")
+            flat = torch.empty(sum(p.numel() for p in params), dtype=dtype, pin_memory=True)
+            layout, offset = [], 0
+            for param in params:
+                count = param.numel()
+                flat[offset : offset + count].copy_(param.data.reshape(-1))
+                layout.append((param, offset, count, param.shape))
+                offset += count
+            self.layouts[index], self.host[index] = layout, flat
+            self._point(index, flat)
+        size = max(flat.numel() for flat in self.host.values())
+        self.slots = [torch.empty(size, dtype=dtype, device=self.device) for _ in range(2)]
+        self.copy_stream = torch.cuda.Stream(self.device)
+        self.slot_free = [torch.cuda.Event(), torch.cuda.Event()]
+        for event in self.slot_free:
+            event.record(torch.cuda.current_stream(self.device))
+        self.loaded = {}  # block index -> (slot, copy-done event)
+        self.last_slot = None  # slot of the block that ran last
+        # KV: the cache object each block saw last, its pinned (K, V) storage,
+        # and two GPU (K, V) slots, all allocated at the first frame.
+        self.kv_cache, self.kv_host = {}, {}
+        self.kv_slots = None
+        self.next = {index: self.order[(k + 1) % len(self.order)] for k, index in enumerate(self.order)}
+        self.handles = []
+        for index in self.order:
+            block = blocks[index]
+            self.handles.append(
+                block.register_forward_pre_hook(self._before(index), with_kwargs=True)
+            )
+            self.handles.append(block.register_forward_hook(self._after(index), with_kwargs=True))
+
+    def _point(self, index, storage):
+        for param, offset, count, shape in self.layouts[index]:
+            param.data = storage[offset : offset + count].view(shape)
+
+    def _kv_ready(self, index):
+        """True when the block's cache lives in pinned memory (after its first frame)."""
+        return index in self.kv_host and self.kv_cache.get(index) is not None
+
+    def _load(self, index, slot):
+        for other, (other_slot, *_) in list(self.loaded.items()):
+            if other_slot == slot:  # the block computed before the current one
+                self._point(other, self.host[other])
+                del self.loaded[other]
+        host = self.host[index]
+        target = self.slots[slot][: host.numel()]
+        with torch.cuda.stream(self.copy_stream):
+            # Do not overwrite the slot before its previous block has run
+            # (and its new KV frame has been copied out, queued earlier).
+            self.copy_stream.wait_event(self.slot_free[slot])
+            target.copy_(host, non_blocking=True)
+            if self._kv_ready(index):
+                cache = self.kv_cache[index]
+                valid = min(cache.next_frame, cache.window_size) * cache.tokens_per_frame
+                for source, destination in zip(self.kv_host[index], self.kv_slots[slot]):
+                    destination[:, :valid].copy_(source[:, :valid], non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(self.copy_stream)
+        self._point(index, target)
+        self.loaded[index] = (slot, done, self.kv_cache.get(index) if self._kv_ready(index) else None)
+
+    def _before(self, index):
+        def hook(module, args, kwargs):
+            cache = _cache_argument(args, kwargs) if index in self.kv_streamed else None
+            if cache is not None and self.kv_cache.get(index) is not cache:
+                # A new streaming state: its first frame allocates its own
+                # storage. Drop a prefetch that carried the old state's KV.
+                self.kv_cache[index] = None
+                if index in self.loaded and self.loaded[index][2] is not None:
+                    self._point(index, self.host[index])
+                    del self.loaded[index]
+            if index not in self.loaded:  # not prefetched: the first call, or an unusual order
+                self._load(index, 0 if self.last_slot is None else 1 - self.last_slot)
+            slot, done, kv = self.loaded[index]
+            self.last_slot = slot
+            torch.cuda.current_stream(self.device).wait_event(done)
+            if cache is not None and kv is cache:
+                cache._storage = self.kv_slots[slot]
+                cache.key_value = None
+            following = self.next[index]
+            if following != index and following not in self.loaded:
+                self._load(following, 1 - slot)  # prefetch while this block runs
+
+        return hook
+
+    def _after(self, index):
+        def hook(module, args, kwargs, output):
+            slot = self.loaded[index][0]
+            stream = torch.cuda.current_stream(self.device)
+            cache = _cache_argument(args, kwargs) if index in self.kv_streamed else None
+            if cache is not None and cache._storage is not None:
+                if self.kv_cache.get(index) is not cache:
+                    self._adopt(index, cache, stream)
+                else:
+                    self._copy_out(index, cache, slot)
+            self.slot_free[slot].record(stream)
+
+        return hook
+
+    def _adopt(self, index, cache, stream):
+        """After a cache's first frame: move its GPU storage to pinned memory."""
+        storage = cache._storage
+        host = self.kv_host.get(index)
+        if host is None or any(h.shape != s.shape or h.dtype != s.dtype for h, s in zip(host, storage)):
+            host = tuple(torch.empty(s.shape, dtype=s.dtype, pin_memory=True) for s in storage)
+            self.kv_host[index] = host
+        if self.kv_slots is None or self.kv_slots[0][0].shape != storage[0].shape:
+            self.kv_slots = [
+                tuple(torch.empty_like(s) for s in storage) for _ in range(2)
+            ]
+        valid = min(cache.next_frame, cache.window_size) * cache.tokens_per_frame
+        for source, destination in zip(storage, host):
+            # On the compute stream: the storage is freed (and its memory
+            # reused, in stream order) once the copy has read it.
+            destination[:, :valid].copy_(source[:, :valid], non_blocking=True)
+        cache._storage = host
+        cache.key_value = None
+        self.kv_cache[index] = cache
+
+    def _copy_out(self, index, cache, slot):
+        """Queue the copy of the frame this block just added to pinned memory."""
+        tokens = cache.tokens_per_frame
+        start = ((cache.next_frame - 1) % cache.window_size) * tokens
+        written = slice(start, start + tokens)
+        self.slot_free[slot].record(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self.copy_stream):
+            self.copy_stream.wait_event(self.slot_free[slot])
+            for source, destination in zip(self.kv_slots[slot], self.kv_host[index]):
+                destination[:, written].copy_(source[:, written], non_blocking=True)
+        cache._storage = self.kv_host[index]
+        cache.key_value = None
+
+
+GIB = 1024**3
+# Working memory of one stream besides weights and KV caches (activations,
+# Flash's buffers, the frame being encoded), measured with every block
+# streamed: 0.68 GiB at 1080p (2,040 Wan tokens per frame) and 2.14 GiB at
+# 4K (8,160). In bf16; FP32 doubles it.
+WORKING_BASE = 0.19 * GIB
+WORKING_PER_TOKEN = 2.386e-4 * GIB
+# PyTorch's allocator reserves more than it hands out, and the gap grows with
+# the working memory. With fixed segments (PyTorch's default) it was 1.43 GiB
+# at 4K (14.54 reserved for 13.11 allocated) and about 0.45 GiB at 1080p, two
+# thirds of the working memory both times; with expandable_segments (what
+# inference.py sets) FRAGMENTATION_EXPANDABLE of it.
+FRAGMENTATION = 0.7
+FRAGMENTATION_EXPANDABLE = 0.3
+# Kept free besides that: cuBLAS workspaces, loaded kernels, other programs
+# growing a little. A plan that left 0.5 GB of the card free ran 9% slower.
+MARGIN = 0.8 * GIB
+
+
+def expandable_segments():
+    """True when PyTorch's CUDA allocator uses expandable segments."""
+    get = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    settings = get() if get is not None else os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    return "expandable_segments:true" in settings.replace(" ", "").lower()
+
+
+def wan_tokens_per_frame(height, width, stride=8):
+    """Wan tokens per frame for an LR frame (padded to the latent grid)."""
+    return (-(-height // stride)) * (-(-width // stride))
+
+
+def nvenc_bytes(out_height, out_width):
+    """GPU memory of an NVENC session at this output size (with lookahead and
+    two passes): measured 0.65 GiB at 1080p and 2.0 GiB at 4K, plus slack."""
+    return int((0.25 + 0.25 * out_height * out_width / 1e6) * GIB)
+
+
+@dataclass(frozen=True)
+class OffloadPlan:
+    streamed_blocks: int
+    streamed_kv: int
+    blocks: int
+    peak: int  # estimated torch allocations, bytes
+    budget: int  # bytes the plan may use
+    pinned: int  # bytes of pinned CPU memory
+
+    def describe(self):
+        if not self.streamed_blocks:
+            where = "Wan fully in GPU memory"
+        else:
+            kv = f" and KV caches of {self.streamed_kv}" if self.streamed_kv else ""
+            where = (
+                f"Wan weights of {self.streamed_blocks}/{self.blocks} blocks{kv} in CPU memory "
+                f"({self.pinned / GIB:.1f} GiB pinned)"
+            )
+        return f"{where}; estimated GPU use {self.peak / GIB:.1f} of {self.budget / GIB:.1f} GiB"
+
+
+def plan_offload(
+    *, height, width, blocks, block_bytes, other_bytes, kv_block_bytes, dtype_bytes,
+    free_bytes, reserve_bytes=0, streamed_blocks=None, streamed_kv=None,
+):
+    """The least streaming that fits: as few KV caches as possible (their
+    new frames are copied back out), and for that as few blocks' weights.
+
+    ``other_bytes``: everything resident besides the blocks (rest of Wan,
+    Flash); ``reserve_bytes``: memory something else will take (NVENC).
+    ``streamed_blocks`` / ``streamed_kv`` fix a count instead of choosing it.
+    Raises MemoryError when nothing allowed fits.
+    """
+    tokens = wan_tokens_per_frame(height, width)
+    working = int((WORKING_BASE + WORKING_PER_TOKEN * tokens) * dtype_bytes / 2)
+    fragmentation = FRAGMENTATION_EXPANDABLE if expandable_segments() else FRAGMENTATION
+    budget = int(free_bytes - MARGIN - fragmentation * working - reserve_bytes)
+    fixed = other_bytes + working
+
+    def peak(streamed, kv):
+        resident = (blocks - streamed) * block_bytes + (blocks - kv) * kv_block_bytes
+        slots = (2 * block_bytes if streamed else 0) + (2 * kv_block_bytes if kv else 0)
+        return fixed + resident + slots
+
+    def plan(streamed, kv):
+        pinned = streamed * block_bytes + kv * kv_block_bytes
+        return OffloadPlan(streamed, kv, blocks, peak(streamed, kv), budget, pinned)
+
+    weight_counts = range(blocks + 1) if streamed_blocks is None else [streamed_blocks]
+    kv_counts = range(blocks + 1) if streamed_kv is None else [streamed_kv]
+    for kv in kv_counts:
+        for streamed in weight_counts:
+            if kv <= streamed and peak(streamed, kv) <= budget:
+                return plan(streamed, kv)
+    if streamed_blocks is not None and streamed_kv is not None:
+        return plan(streamed_blocks, min(streamed_kv, streamed_blocks))  # as asked, even if over
+    raise MemoryError(
+        f"A {width}x{height} input needs about {peak(blocks, blocks) / GIB:.1f} GiB of GPU memory "
+        f"even with all of Wan in CPU memory; {budget / GIB:.1f} GiB is available "
+        f"({free_bytes / GIB:.1f} GiB free, minus {(MARGIN + fragmentation * working) / GIB:.1f} GiB margin"
+        f"{f' and {reserve_bytes / GIB:.1f} GiB for NVENC' if reserve_bytes else ''})."
+    )

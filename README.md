@@ -1,110 +1,103 @@
-<h1 align="center">RelayVSR</h1>
+<div align="center">
 
-<h3 align="center">Large-Small Model Collaboration for Efficient Real-World Video Super-Resolution</h3>
+<h1>RelayVSR — 4K on a 16 GB GPU</h1>
 
-<p align="center">
-  Xijun Wang · Xin Li · Zirui Lang · Suhang Yao · Haoran Li · Zhibo Chen
+<p>An unofficial fork of
+<a href="https://github.com/kopperx/RelayVSR">RelayVSR</a>
+for 4× video super-resolution up to 4K output on a consumer GPU, on Windows and Linux.</p>
+
+<p>
+  <a href="docs/installation.md">Installation</a> ·
+  <a href="docs/usage.md">Command line</a> ·
+  <a href="docs/performance.md">Speed and memory</a> ·
+  <a href="docs/README_ORIGINAL.md">Original README</a>
 </p>
 
-<p align="center"><strong>Accepted at ICLR 2027</strong></p>
+</div>
 
-<p align="center">
-  🌐 <a href="https://kopperx.github.io/RelayVSR/">Project Page</a> &nbsp;·&nbsp;
-  📄 <a href="https://arxiv.org/abs/2609.37850">arXiv</a> &nbsp;·&nbsp;
-  🤗 <a href="https://huggingface.co/kopper/RelayVSR">Hugging Face</a>
-</p>
+## Overview
 
-RelayVSR performs collaborative streaming 4× video super-resolution with sparse
-Wan references and a compact conditional decoder. This repository contains
-inference code and the [project website source](docs/).
+[RelayVSR](https://kopperx.github.io/RelayVSR/)
+([paper](https://arxiv.org/abs/2609.37850),
+[models](https://huggingface.co/kopper/RelayVSR)) by Xijun Wang, Xin Li,
+Zirui Lang, Suhang Yao, Haoran Li and Zhibo Chen performs collaborative
+streaming 4× video super-resolution: a large Wan model generates sparse
+reference frames and a compact decoder (Flash) produces every frame from them.
+At 960×540 → 3840×2160 Wan alone needs more than 20 GiB of GPU memory
+(9.2 GiB of weights and 11.2 GiB of KV cache), so the original runs out of
+memory on 16 GB already at 624×360 input. This fork runs it on a
+16 GB GPU and adds:
 
-https://github.com/user-attachments/assets/200a3806-00be-474b-8116-829cdaf9fb17
+- **4K on 16 GB:** Wan's transformer blocks, and if needed their KV caches,
+  stay in page-locked CPU memory and are copied to the GPU block by block while
+  the previous block runs. How many is chosen from the free GPU memory before
+  the models load; the output is bit-identical to keeping everything on the GPU.
+- **Correct colors:** the input is converted with its own YUV matrix, range and
+  chroma siting, and the output is written as tagged BT.709 (the original used
+  BT.601 for everything and wrote no tags, which shifted hues in HD players).
+- **Encoding:** libx264 as in the original by default; libx265, NVENC HEVC /
+  H.264 / AV1 and lossless FFV1, 10-bit output, `.mp4` / `.mov` / `.mkv`.
+  Encoding runs on its own thread, next to the GPU work.
+- **For front ends:** a progress line per window, and with `--progress-json`
+  machine-readable events and cancellation through stdin.
+- **Windows:** `uv.lock` covers Windows (with `triton-windows`) as well as
+  Linux; PyTorch 2.16 with CUDA 13.2.
 
-<p align="center">
-  <a href="https://kopperx.github.io/RelayVSR/assets/RelayVSR-film.mp4">Download MP4 · 1080p</a> &nbsp;·&nbsp; <a href="https://kopperx.github.io/RelayVSR/#long-form">1,000-frame comparisons</a>
-</p>
+## Requirements
 
-<details>
-<summary>Method overview from the paper</summary>
+- Windows 11 (developed and measured there) or Linux, as in the original
+- NVIDIA GPU with 16 GB of VRAM for 4K output (1080p output fits on the GPU as
+  in the original) and a driver that supports CUDA 13.2
+- 32 GB of RAM or more for 4K output (up to 14 GiB of it page-locked)
+- [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13
 
-![RelayVSR overview from the paper](assets/intro-figure.png)
+See [Installation](docs/installation.md) for details.
 
-</details>
+## Quick start
 
-## Demo
+1. Create the environment (`.venv` in the repository root):
 
-The input starts on the left and the 4× output on the right. The divider moves
-from right to left until the output fills the frame.
-The watermark strip is cropped from both views. The output area is not resized;
-the MP4 is 3544×1832 at 24 fps with all 265 frames.
+   ```bash
+   uv sync --locked --extra cu132
+   ```
 
-https://github.com/user-attachments/assets/937a6084-3a59-4ccb-9a9c-6f0462693186
+2. Download the two checkpoints into `weights/`:
 
-[Download the MP4](assets/demo/relayvsr-comparison.mp4)
+   ```bash
+   uvx hf download kopper/RelayVSR flash.safetensors wan.safetensors --local-dir weights
+   ```
 
-## Setup
+3. Activate the environment (`.venv\Scripts\activate` on Windows,
+   `source .venv/bin/activate` on Linux) and upscale a video 4×:
 
-Linux, Python 3.11–3.13 and an NVIDIA GPU:
+   ```bash
+   python inference.py --input input.mp4 --output output_x4.mp4
+   ```
 
-```bash
-uv sync --locked --extra cu128
-source .venv/bin/activate
-```
+   For 4K output, give a 960×540 input; nothing else is needed. For HEVC
+   10-bit with the GPU's encoder, add `--video-codec hevc_nvenc`.
 
-## Inference
+## Documentation
 
-Download the two checkpoints from the
-[Hugging Face repository](https://huggingface.co/kopper/RelayVSR) into `weights/`:
+- [Installation](docs/installation.md): uv on Windows and Linux, model files,
+  memory requirements
+- [Command line](docs/usage.md): every option, colors, encoding, memory
+  planning, progress and cancellation
+- [Speed and memory](docs/performance.md): how block streaming works, with
+  measurements
+- [Original README](docs/README_ORIGINAL.md): the original RelayVSR
+  documentation (method overview, demo, citation)
 
-```bash
-uvx hf download kopper/RelayVSR flash.safetensors wan.safetensors --local-dir weights
-```
+## License and citation
 
-The expected paths are `weights/wan.safetensors` and
-`weights/flash.safetensors`, resolved relative to `inference.py`.
-The bundled `assets/demo/input.mp4` is used when `--input` is omitted.
+This fork is distributed under the same Apache License 2.0 as the original
+RelayVSR (see [LICENSE](LICENSE)). The original copyright notices are kept, and
+every original file changed here starts with a `Modified in this fork` comment;
+files added here start with `Added in this fork`. This is an unofficial fork,
+not affiliated with or endorsed by the RelayVSR authors.
 
-```bash
-python inference.py \
-  --output output_x4.mp4
-```
-
-Pass `--input path/to/video.mp4` to process another video, or provide an
-ordered image directory together with `--fps`.
-
-The default Flash checkpoint is **S, step 60000, EMA**, trained with a two-frame
-video attention window (current frame and one predecessor) and current-relative
-temporal RoPE. Override either path with `--wan-checkpoint` or `--flash-checkpoint`.
-
-- `--window-size 16`: generate reference endpoints every 15 frames. Increase
-  this value to let the small model process more intermediate frames.
-- `--fps 24`: override the input FPS; required for image directories.
-- `--max-frames 100`: process at most 100 frames.
-- `--dtype bf16`: inference precision; `fp16` and `fp32` are also supported.
-- `--overwrite`: replace an existing output.
-
-Video FPS is preserved. Output resolution is exactly 4× the input; audio is not
-copied. Each model loads its own safetensors directly, without runtime adapter
-merging. Both files contain their model configuration; the Wan file also contains
-the prompt embeddings.
-
-## Citation
-
-```bibtex
-@misc{wang2026relayvsr,
-  title={RelayVSR: Large-Small Model Collaboration for Efficient Real-World Video Super-Resolution},
-  author={Xijun Wang and Xin Li and Zirui Lang and Suhang Yao and Haoran Li and Zhibo Chen},
-  year={2026},
-  eprint={2609.37850},
-  archivePrefix={arXiv},
-  primaryClass={cs.CV},
-  url={https://arxiv.org/abs/2609.37850}
-}
-```
-
-## License
-
-Apache-2.0. The Wan implementation retains its upstream copyright notice.
-Acknowledgments: [Diffusers](https://github.com/huggingface/diffusers),
+If you use RelayVSR in research, please cite the original paper (see
+[Citation](docs/README_ORIGINAL.md#citation)). Acknowledgments of the original:
+[Diffusers](https://github.com/huggingface/diffusers),
 [Wan](https://github.com/Wan-Video/Wan2.2) and
 [FlashVSR](https://github.com/OpenImagingLab/FlashVSR).

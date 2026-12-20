@@ -1,5 +1,7 @@
 # Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
 # Modified for RelayVSR: streaming inference, sparse conditioning, and spatial attention.
+# Modified in this fork (2026-12-20): streaming conditioning keeps a token axis of 1
+# and is broadcast, instead of being expanded to every token (same values, less memory).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1366,16 +1368,16 @@ class WanTransformer3DModel(
                 encoder_hidden_states,
             )
         else:
-            if timestep.ndim == 2:
-                token_count = timestep.shape[1]
-            elif timestep.ndim == 1:
-                token_count = 1
-            else:
+            if timestep.ndim not in (1, 2):
                 raise ValueError("Streaming timestep must have shape [batch] or [batch, tokens].")
+            # The cached conditioning comes from one timestep shared by every
+            # token: keep a token axis of 1 and let the blocks broadcast it
+            # (the same values; expanding made each block materialize a
+            # tokens x 6 x dim FP32 copy, 574 MiB at 4K).
             temb, timestep_proj, encoder_hidden_states = self._expand_streaming_conditioning(
                 streaming_state=streaming_state,
                 batch_size=batch_size,
-                token_count=token_count,
+                token_count=1,
             )
 
         # 4. Transformer blocks

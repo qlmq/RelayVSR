@@ -2,24 +2,40 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = []
 # ///
+# Modified in this fork (2026-12-20): progress lines and --progress-json events,
+# "cancel" on stdin, output codec and pixel format options, color-managed input and
+# output, encoding on a background thread, and streaming of Wan's weights and KV cache
+# from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
+# with PyTorch's expandable_segments and Triton's FP fusion set by default.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
 import argparse
 import json
+import os
 import sys
 import threading
 import time
 from pathlib import Path
 
-import torch
+# Before torch allocates: growable segments instead of fixed blocks cut the
+# allocator's fragmentation (at 4K, 0.5 instead of 1.3 GiB reserved but
+# unused) with the same output. A value set by the user wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# Triton 3.9 fuses multiply-adds in its kernels by default but warns that 3.10
+# will not; keep fusing so the output does not change with the Triton version.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
-from refvsr_inference.checkpoints import load_checkpoints
-from refvsr_inference.color import RGB48_WHITE, probe_colors
-from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args
-from refvsr_inference.media import FrameCount, VideoWriter, input_fps, iter_frames
-from refvsr_inference.models.wan.sampling import WanVSRPipeline
-from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame
+import psutil  # noqa: E402
+import torch  # noqa: E402
+
+from refvsr_inference.checkpoints import load_checkpoints, wan_memory_profile  # noqa: E402
+from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
+from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
+from refvsr_inference.media import FrameCount, VideoWriter, input_fps, input_size, iter_frames  # noqa: E402
+from refvsr_inference.models.wan.sampling import WanVSRPipeline  # noqa: E402
+from refvsr_inference.runtime.offload import GIB, nvenc_bytes, plan_offload, wan_tokens_per_frame  # noqa: E402
+from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame  # noqa: E402
 
 
 def parse_args():
@@ -51,6 +67,17 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cpu-threads", type=int, default=8)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--wan-offload-blocks", type=offload_count, default="auto",
+        help="How many of Wan's 30 transformer blocks keep their weights in CPU memory and "
+        "are copied to the GPU as they run; the output is the same, only slower "
+        "(default: auto, the fewest that fit in the free GPU memory)",
+    )
+    parser.add_argument(
+        "--wan-offload-kv", type=offload_count, default="auto",
+        help="Of those, how many also keep their KV cache in CPU memory (needed for 4K "
+        "output on 16 GB) (default: auto)",
+    )
     parser.add_argument(
         "--progress-json", action="store_true",
         help=f"Also print machine-readable progress lines ('{PROGRESS_PREFIX}{{json}}') "
@@ -105,6 +132,60 @@ def print_line(text):
     sys.stdout.flush()
 
 
+def offload_count(value):
+    if value == "auto":
+        return value
+    try:
+        count = int(value)
+    except ValueError:
+        count = -1
+    if count < 0:
+        raise argparse.ArgumentTypeError("expected auto or a count >= 0")
+    return count
+
+
+def plan_wan_offload(args, device, dtype, encoder):
+    """(Wan blocks streamed from CPU memory, of those with their KV cache),
+    chosen from the input size and the free GPU memory unless given."""
+    given_blocks, given_kv = (
+        None if value == "auto" else value for value in (args.wan_offload_blocks, args.wan_offload_kv)
+    )
+    if device.type != "cuda":
+        if given_blocks or given_kv:
+            raise ValueError("--wan-offload-blocks / --wan-offload-kv need a CUDA device.")
+        return 0, 0
+    profile = wan_memory_profile(args.wan_checkpoint, args.flash_checkpoint, dtype)
+    height, width = input_size(args.input)
+    if given_blocks is not None:
+        given_blocks = min(given_blocks, profile["blocks"])
+    if given_kv is not None:
+        given_kv = min(given_kv, given_blocks if given_blocks is not None else profile["blocks"])
+    free, _ = torch.cuda.mem_get_info(device)
+    reserve = nvenc_bytes(4 * height, 4 * width) if encoder.spec.family == "nvenc" else 0
+    plan = plan_offload(
+        height=height, width=width, blocks=profile["blocks"],
+        block_bytes=profile["block_bytes"], other_bytes=profile["other_bytes"],
+        kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width),
+        dtype_bytes=torch.empty((), dtype=dtype).element_size(), free_bytes=free,
+        reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
+    )
+    print_line(f"Memory: {plan.describe()}")
+    if plan.pinned:
+        # Loading holds the whole checkpoint in RAM while the streamed part is
+        # copied to pinned memory; the KV caches are pinned at the first frame.
+        needed = plan.pinned + profile["blocks"] * profile["block_bytes"] + profile["other_bytes"]
+        available = psutil.virtual_memory().available
+        if needed + 2 * GIB > available:
+            raise MemoryError(
+                f"Streaming Wan from CPU memory needs about {needed / GIB:.1f} GiB of RAM; "
+                f"{available / GIB:.1f} GiB is available."
+            )
+    if plan.peak > plan.budget:
+        sys.stderr.write("Warning: the given offload counts may not fit in GPU memory.\n")
+        sys.stderr.flush()
+    return plan.streamed_blocks, plan.streamed_kv
+
+
 @torch.no_grad()
 def main(args):
     if args.window_size < 2 or args.cpu_threads < 1:
@@ -148,8 +229,10 @@ def main(args):
     )
     device = torch.device(args.device)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
+    streamed_blocks, streamed_kv = plan_wan_offload(args, device, dtype, encoder)
     wan, flash = load_checkpoints(
-        args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype
+        args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
+        wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
     )
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
@@ -217,6 +300,7 @@ def main(args):
     extra = {}
     if device.type == "cuda":
         extra["vram_peak_gib"] = round(torch.cuda.max_memory_allocated(device) / 1024**3, 2)
+        extra["vram_reserved_peak_gib"] = round(torch.cuda.max_memory_reserved(device) / 1024**3, 2)
     emit_progress(
         emit, "done", frames=writer.frames, fps=float(fps), output=str(args.output),
         inference_seconds=round(seconds, 3), **extra,

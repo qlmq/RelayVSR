@@ -1,0 +1,161 @@
+# Command line
+
+[← README](../README.md) · [Installation](installation.md) · [Command line](usage.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
+
+```bash
+python inference.py --input input.mp4 --output output_x4.mp4
+```
+
+The output is exactly 4× the input in each direction and keeps the input's
+frame rate. Only video is written: audio, subtitles and chapters are not
+copied (mux them from the input afterwards if needed). The output is written to
+a temporary file `.refvsr-*.<extension>` next to it and renamed when complete,
+so an interrupted run never leaves a partial output.
+
+Options marked *fork* were added in this fork; the rest are the original's.
+
+## Input and output
+
+| Option | Default | |
+|---|---|---|
+| `--input` | `assets/demo/input.mp4` | A video, or a directory of images in name order (then `--fps` is required). |
+| `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `.mkv` only for `--video-codec ffv1`. |
+| `--overwrite` | off | Replace an existing output. |
+| `--fps` | the input's | Override the frame rate; required for image directories. |
+| `--start-frame` | 0 | Skip frames at the start. |
+| `--max-frames` | all | Process at most this many frames. |
+
+## Model
+
+| Option | Default | |
+|---|---|---|
+| `--wan-checkpoint` | `weights/wan.safetensors` | |
+| `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. |
+| `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
+| `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
+| `--seed` | 42 | |
+| `--device` | `cuda` | |
+| `--cpu-threads` | 8 | CPU threads for PyTorch. |
+
+## Colors
+
+*Fork.* The original converted every input with the BT.601 matrix and wrote
+the output without color tags, so players treated HD output as BT.709 and hues
+shifted. Now:
+
+- **Input:** converted to RGB with the stream's own matrix, range and chroma
+  siting. Untagged input is treated as BT.709 from 720 lines up and BT.601
+  below; 4:2:0 / 4:2:2 chroma is left-sited (center for `yuvj*`). A line such
+  as `Input colors: bt601 limited range (untagged, chosen by height)` says what
+  was used.
+- **Output:** BT.709, limited range, left-sited chroma, tagged as such (matrix,
+  primaries, transfer and range in every container; chroma siting in
+  `.mp4` / `.mov`).
+- **HDR input** (PQ or HLG) is processed as SDR, with a warning on stderr: its
+  colors and brightness will be wrong.
+
+## Encoding
+
+*Fork.* The option names follow FlashVSR+.
+
+| Option | |
+|---|---|
+| `--video-codec` | `libx264` (default, as in the original), `libx265`, `hevc_nvenc`, `h264_nvenc`, `av1_nvenc` (RTX 40 series and newer), or lossless `ffv1` |
+| `--video-preset` | `ultrafast` … `placebo` for x264 / x265, `p1` … `p7` for NVENC; not for FFV1 |
+| `--video-quality` | CRF for x264 / x265, CQ for NVENC: 0–51 (`av1_nvenc` 0–63), lower is better; not for FFV1 |
+| `--video-pix-fmt` | Output pixel format (see below) |
+
+Defaults per codec:
+
+| Codec | Preset | Quality | Pixel format | Other pixel formats | Containers |
+|---|---|---|---|---|---|
+| `libx264` | `fast` | CRF 18 | `yuv420p` | `yuv444p`, `yuv420p10le`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
+| `libx265` | `slow` | CRF 16 | `yuv420p10le` | `yuv420p`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
+| `hevc_nvenc` | `p7`, tune `uhq` | CQ 16 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
+| `h264_nvenc` | `p7`, tune `hq` | CQ 16 | `yuv420p` | `yuv444p` | mp4, mov, mkv |
+| `av1_nvenc` | `p7`, tune `uhq` | CQ 20 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
+| `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mkv |
+
+- NVENC encodes with VBR at constant quality, two-pass (`multipass fullres`),
+  spatial and temporal AQ, 20 frames of lookahead and 4 B-frames;
+  `hevc_nvenc` is capped at 80 Mbit/s. FFV1 is version 3, intra-only, with 24
+  slices and CRCs.
+- With a 10-bit pixel format the model's output goes to the encoder at 16 bits
+  per channel instead of being rounded to 8 bits, which reduces banding.
+- 10-bit H.264 NVENC needs an RTX 50 series GPU and is not offered.
+- HEVC in `.mp4` / `.mov` is tagged `hvc1` so that Apple players open it.
+- Encoding (color conversion, encoding and muxing) runs on its own thread, so a
+  CPU encoder works while the GPU processes the next frames. libx264 uses all
+  CPU threads (the original used one).
+- A wrong combination (e.g. `ffv1` with `.mp4`, an NVENC preset for x264,
+  `--video-quality` with FFV1) and an encoder that cannot open (e.g. no NVENC
+  GPU) fail before the models load.
+
+A line such as `Encoder: hevc_nvenc, p7, uhq, cq 16, yuv420p10le, BT.709
+limited range` shows the settings used.
+
+## Memory planning
+
+*Fork.* Wan's 30 transformer blocks hold 9.2 GiB of weights, and their KV
+caches grow with the frame size (11.2 GiB at 960×540 input). Blocks can keep
+their weights, and their KV caches too, in page-locked CPU memory; they are
+copied to the GPU one block at a time, the next one while the current one
+runs. The computation is the same, so the output is bit-identical; only speed
+changes (see [Speed and memory](performance.md)).
+
+| Option | Default | |
+|---|---|---|
+| `--wan-offload-blocks` | `auto` | How many blocks keep their weights in CPU memory (0–30). |
+| `--wan-offload-kv` | `auto` | How many of those also keep their KV cache in CPU memory. |
+
+`auto` estimates the GPU memory each plan needs from the input size and
+picks the fewest blocks that fit in the GPU memory free before the models
+load, keeping a margin. With an NVENC codec it also reserves the encoder's
+memory (about 0.75 GiB at 1080p, 2.3 GiB at 4K). The plan is printed:
+
+```text
+Memory: Wan fully in GPU memory; estimated GPU use 12.9 of 13.8 GiB
+Memory: Wan weights of 30/30 blocks and KV caches of 5 in CPU memory (11.0 GiB pinned); estimated GPU use 13.1 of 13.3 GiB
+```
+
+If nothing fits (input larger than about 960×540 on 16 GB, or other programs
+using the GPU), or the RAM is too small for the page-locked part, the run
+stops with a `MemoryError` before the models load. Numbers given by hand are
+used as given, with a warning if they may not fit.
+
+## Progress and cancellation
+
+*Fork.* After each window a line goes to stdout:
+
+```text
+frames 31/80 (window 1: 15 frames in 1.21s)
+```
+
+The first window has `--window-size` frames, later ones `--window-size − 1`.
+The total is exact for image directories and for `.mp4` / `.mov` input. For
+other containers it starts as duration × frame rate, marked
+`(estimated total)`, until a background thread has counted the packets; it is
+left out when the input has no duration. `--start-frame` and `--max-frames`
+are applied. The run ends with `Saved 80 frames to output.mp4 (8.25s)`.
+
+### `--progress-json`
+
+Adds machine-readable lines `@@progress {json}`:
+
+| Event | When | Fields |
+|---|---|---|
+| `start` | before the models load | `input`, `output`, `total_frames`, `total_exact` |
+| `temporary` | the temporary output is created | `path` |
+| `chunk` | after each window | `index`, `frames`, `produced`, `seconds`, `total_frames`, `total_exact` |
+| `done` | at the end | `frames`, `fps`, `output`, `inference_seconds`, `vram_peak_gib`, `vram_reserved_peak_gib` |
+
+With `--progress-json`, a line `cancel` on stdin stops the run like Ctrl+C,
+within about a second. Keeping stdin open does not delay a normal exit.
+
+### Exit status
+
+| Status | |
+|---|---|
+| 0 | Done. |
+| 1 | Error, including encoding errors and `MemoryError` from the planning. |
+| 130 | Canceled (`cancel` or Ctrl+C): `Canceled` on stderr, the temporary file is removed and no output is written. |

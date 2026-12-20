@@ -1,3 +1,5 @@
+# Added in this fork (2026-12-20). Licensed under the Apache License, Version 2.0,
+# like the rest of RelayVSR (see LICENSE).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
 The option names and the non-x264 defaults follow FlashVSR+ (``--video-codec``,
@@ -67,7 +69,7 @@ class CodecSpec:
 CODECS = {
     "libx264": CodecSpec(
         "x264", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p",
-        X26X_PRESETS, "fast", 18.0, threads=1,
+        X26X_PRESETS, "fast", 18.0,
     ),
     "libx265": CodecSpec(
         "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "slow", 16.0,

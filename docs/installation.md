@@ -1,0 +1,85 @@
+# Installation
+
+[← README](../README.md) · [Installation](installation.md) · [Command line](usage.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
+
+## Requirements
+
+- Windows 11 (developed and measured there) or Linux. The lock file covers
+  both; this fork has not been run on Linux.
+- NVIDIA GPU with CUDA and a driver that supports CUDA 13.2 (`nvidia-smi`
+  shows "CUDA Version" 13.2 or higher).
+  - 1080p output (from 480×270) keeps both models on a 16 GB GPU, as in the
+    original.
+  - 4K output (from 960×540) fits in 16 GB by keeping parts of Wan in CPU
+    memory (see [Memory planning](usage.md#memory-planning)). Smaller GPUs
+    work the same way, down to about 4 GB of free memory at 1080p.
+- RAM: 16 GB is enough for 1080p (the process peaks at 10 GiB while the
+  models load). For 4K, 32 GB or more: up to 14 GiB of page-locked memory
+  while processing, and while the models load also the whole Wan checkpoint
+  (9.7 GiB) plus 2 GiB.
+- Python 3.11–3.13 and [uv](https://docs.astral.sh/uv/).
+
+## Install with uv
+
+```bash
+uv sync --locked --extra cu132
+```
+
+This creates `.venv` in the repository root with exactly the versions in
+`uv.lock`:
+
+- PyTorch 2.16 `+cu132` from the PyTorch package index (the original used
+  PyTorch 2.10 with `--extra cu128`, which PyTorch 2.16 no longer offers).
+- Triton 3.9: `triton` on Linux, `triton-windows` on Windows. RelayVSR's
+  spatial attention kernels need it on CUDA.
+- diffusers 0.43.0, PyAV 19 (PyAV 18 on Python 3.11), and the rest of the
+  dependencies in `pyproject.toml`.
+
+Activate it before running `inference.py`:
+
+```bash
+.venv\Scripts\activate        # Windows
+source .venv/bin/activate     # Linux
+```
+
+Do not use `uv run` without `--extra cu132`: it syncs the environment first and,
+without the extra, would replace the CUDA build of PyTorch with the CPU one.
+
+PyAV's wheels include FFmpeg with libx264, libx265, FFV1 and the NVENC
+encoders, so no separate FFmpeg is needed. NVENC needs an NVIDIA GPU with the
+encoder (AV1 from the RTX 40 series on).
+
+## Model files
+
+Download the two checkpoints from
+[Hugging Face](https://huggingface.co/kopper/RelayVSR) into `weights/`:
+
+```bash
+uvx hf download kopper/RelayVSR flash.safetensors wan.safetensors --local-dir weights
+```
+
+`inference.py` looks for `weights/wan.safetensors` and
+`weights/flash.safetensors` next to itself; `--wan-checkpoint` and
+`--flash-checkpoint` override them. Checkpoints in the `relayvsr-flash-x2-v1`
+format (`*_x2.safetensors`) are not supported.
+
+## Check the installation
+
+```bash
+python inference.py --output demo_x4.mp4 --max-frames 32
+```
+
+This upscales the first 32 frames of the bundled `assets/demo/input.mp4`
+(624×360 → 2496×1440, which does not fit on a 16 GB GPU without this fork's
+block streaming; the `Memory:` line shows what was moved to CPU memory). The
+first run compiles Triton kernels, which makes the first window about 10
+seconds slower; the kernels are cached for later runs.
+
+## Environment variables
+
+`inference.py` sets two variables unless they are already set:
+
+| Variable | Value set | Why |
+|---|---|---|
+| `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` | Less memory reserved but unused by PyTorch's allocator (at 4K 0.66 instead of 1.43 GiB). The output is the same. |
+| `TRITON_DEFAULT_FP_FUSION` | `1` | Triton 3.9 fuses multiply-adds by default but warns that 3.10 will not; keeping it on keeps the output the same across Triton versions. |

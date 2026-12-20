@@ -1,3 +1,5 @@
+# Added in this fork (2026-12-20). Licensed under the Apache License, Version 2.0,
+# like the rest of RelayVSR (see LICENSE).
 """YUV <-> RGB conversion with the right matrix, range and chroma siting.
 
 PyAV's ``to_ndarray`` / ``from_ndarray`` convert with swscale's defaults:

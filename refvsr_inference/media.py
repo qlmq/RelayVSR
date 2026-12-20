@@ -1,7 +1,11 @@
+# Modified in this fork (2026-12-20): frame counting for progress reports,
+# input_size(), color-managed decoding and encoding (color.py), the output codec
+# choice (encoding.py), .mp4 / .mov / .mkv output, and encoding on a background thread.
 """Incremental RGB input and atomic video output, with rational frame rates."""
 
 from __future__ import annotations
 
+import queue
 import tempfile
 import threading
 from fractions import Fraction
@@ -48,6 +52,20 @@ def _image_paths(path):
     if not path.is_dir():
         return [path]
     return sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+
+
+def input_size(path):
+    """(height, width) of the input's frames."""
+    path = Path(path)
+    if _is_image_input(path):
+        images = _image_paths(path)
+        if not images:
+            raise ValueError(f"No images in {path}.")
+        with Image.open(images[0]) as image:
+            return image.height, image.width
+    with av.open(str(path)) as container:
+        context = _video_stream(container).codec_context
+        return context.height, context.width
 
 
 class FrameCount:
@@ -147,14 +165,29 @@ class VideoWriter:
     """Writes RGB frames to a temporary file next to ``path`` and moves it into
     place only when the video is complete. The container follows the suffix
     (.mp4, .mov, .mkv); frames are uint8 RGB, or uint16 RGB with white at
-    color.RGB48_WHITE for 10-bit output, written as BT.709 limited range."""
+    color.RGB48_WHITE for 10-bit output, written as BT.709 limited range.
+
+    Color conversion, encoding and muxing run on a background thread, so the
+    encoder works while the model computes the next frames (a CPU encoder at
+    4K took as long per frame as the model). ``write`` hands frames over
+    through a short queue and raises the thread's error, if it had one. Every
+    wait has a short timeout, so Ctrl+C (and "cancel") interrupts it on
+    Windows too.
+    """
+
+    QUEUE_FRAMES = 4
 
     def __init__(self, path, fps, encoder=None):
         self.path, self.fps = Path(path), fps
         self.encoder = encoder or VideoEncoder()
         self.container = self.stream = None
         self.to_yuv = YUVEncoderInput(self.encoder.encoder_pixel_format)
-        self.frames = 0
+        self.frames = 0  # frames handed to write()
+        self.encoded = 0  # frames the thread has encoded
+        self.error = None
+        self.queue = queue.Queue(maxsize=self.QUEUE_FRAMES)
+        self.stop = threading.Event()
+        self.thread = None
 
     def __enter__(self):
         suffix = self.path.suffix.lower()
@@ -169,12 +202,41 @@ class VideoWriter:
         self.container = av.open(
             str(self.temporary), mode="w", format=CONTAINER_FORMATS[suffix]
         )
+        self.thread = threading.Thread(target=self._run, name="video-writer", daemon=True)
+        self.thread.start()
         return self
 
     def write(self, frame):
         rgb = frame.numpy() if isinstance(frame, torch.Tensor) else frame
         if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype not in (np.uint8, np.uint16):
             raise ValueError("Expected uint8 or uint16 RGB [H,W,3].")
+        while True:
+            self._raise_error()
+            try:
+                self.queue.put(rgb, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+        self.frames += 1
+
+    def _raise_error(self):
+        if self.error is not None:
+            raise RuntimeError(f"Encoding failed: {self.error}") from self.error
+
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    rgb = self.queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if rgb is None:
+                    return
+                self._encode(rgb)
+        except BaseException as error:  # reported by write() / __exit__
+            self.error = error
+
+    def _encode(self, rgb):
         h, w = rgb.shape[:2]
         if self.stream is None:
             self.stream = self.container.add_stream(self.encoder.codec, rate=self.fps)
@@ -187,14 +249,28 @@ class VideoWriter:
         # The filter graph's frames carry its 1/1000 time base: number them in
         # the encoder's, 1/fps (add_stream's rate), instead.
         yuv.time_base = 1 / Fraction(self.fps)
-        yuv.pts = self.frames
+        yuv.pts = self.encoded
         for packet in self.stream.encode(yuv):
             self.container.mux(packet)
-        self.frames += 1
+        self.encoded += 1
+
+    def _join(self):
+        while self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout=0.1)
 
     def __exit__(self, exc_type, exc, traceback):
         try:
             if exc_type is None:
+                while True:  # the end marker, after the queued frames
+                    self._raise_error()
+                    try:
+                        self.queue.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if not self.thread.is_alive():
+                            break
+                self._join()
+                self._raise_error()
                 if self.stream is None:
                     raise ValueError("Cannot publish an empty video.")
                 for packet in self.stream.encode():
@@ -203,6 +279,9 @@ class VideoWriter:
                 self.container = None
                 self.temporary.replace(self.path)
         finally:
+            # On an error or a cancel: stop the thread after its current frame.
+            self.stop.set()
+            self._join()
             if self.container is not None:
                 self.container.close()
             self.temporary.unlink(missing_ok=True)

@@ -6,7 +6,8 @@
 # "cancel" on stdin, output codec and pixel format options, color-managed input and
 # output, encoding on a background thread, and streaming of Wan's weights and KV cache
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
-# with PyTorch's expandable_segments and Triton's FP fusion set by default.
+# with PyTorch's expandable_segments and Triton's FP fusion set by default, input
+# decoded ahead on a thread, and output frames copied off the GPU without waiting.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -258,7 +259,12 @@ def main(args):
         window_size=args.window_size,
         seed=args.seed,
     )
-    frames = iter_frames(args.input, max_frames=args.max_frames, start_frame=args.start_frame)
+    # Decoding ahead into page-locked memory keeps the GPU from waiting for
+    # the next input frame and makes its upload asynchronous.
+    frames = iter_frames(
+        args.input, max_frames=args.max_frames, start_frame=args.start_frame,
+        pin_memory=device.type == "cuda", prefetch=8,
+    )
     packets = (InputFrame(i, rgb, source_time=i / float(fps)) for i, rgb in enumerate(frames))
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -268,13 +274,21 @@ def main(args):
             emit_progress(emit, "temporary", path=str(writer.temporary))
             window, window_frames, window_started = 0, 0, time.perf_counter()
             for result in stream.frames(packets):
+                # HWC from the start: the first operation reads the CHW output
+                # and writes HWC, the same values as converting first and
+                # transposing after, without a separate transposing copy.
+                chw = result.rgb[0]
                 if encoder.high_bit_depth:
                     # 16-bit RGB, so the 10-bit encode is not limited to 8-bit steps.
-                    rgb = result.rgb[0].float().add_(1).mul_(RGB48_WHITE / 2)
+                    rgb = chw.new_empty(chw.shape[1:] + (3,), dtype=torch.float32)
+                    rgb.copy_(chw.permute(1, 2, 0)).add_(1).mul_(RGB48_WHITE / 2)
                     rgb = rgb.round_().clamp_(0, RGB48_WHITE).to(torch.uint16)
                 else:
-                    rgb = result.rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
-                writer.write(rgb.permute(1, 2, 0).contiguous().cpu())
+                    rgb = chw.new_empty(chw.shape[1:] + (3,))
+                    torch.add(chw.permute(1, 2, 0), 1, out=rgb)
+                    rgb = rgb.mul_(127.5).clamp_(0, 255).to(torch.uint8)
+                # A CUDA tensor: the writer copies it off the GPU without waiting.
+                writer.write(rgb)
                 window_frames += 1
                 if result.index != result.window_end:
                     continue

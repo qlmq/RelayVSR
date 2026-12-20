@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-20): local_attention() can take the KV planes as
+# two tensors (video_key / video_value), which the Triton kernel reads in place.
 """Query-centred, half-open, boundary-truncated conditional GQA.
 
 K/V planes are supplied in semantic order by the caller (conditions, then
@@ -120,6 +122,8 @@ def local_attention(
     temporal_window: int = 1,
     kv_plane_mask: torch.Tensor | None = None,
     relative_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+    video_key: torch.Tensor | None = None,
+    video_value: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Q=[B,Hq,T*H*W,D], K/V=[B,Hkv,F*H*W,D], with caller-applied spatial RoPE.
 
@@ -131,8 +135,25 @@ def local_attention(
     Row lag rotates the first Dt key channels by -lag; conditions are untouched.
     Q/K must not already include temporal RoPE when relative_rope is supplied.
     The tables are fixed (non-trainable), with adjacent even/odd channel pairs.
+    video_key / video_value, if given, hold the planes after those in key /
+    value: the result equals passing their concatenation along dim 2, but the
+    Triton kernel reads both in place (single query frame only).
     """
     n = height * width
+    split = video_key is not None
+    if split != (video_value is not None):
+        raise ValueError("video_key and video_value go together.")
+    if split and condition_planes is not None:
+        raise ValueError("Split KV planes require a single query frame without condition_planes.")
+    if split and (
+        video_key.shape != video_value.shape
+        or video_key.shape[:2] != key.shape[:2]
+        or video_key.shape[3] != key.shape[3]
+        or video_key.dtype != key.dtype
+        or video_key.device != key.device
+    ):
+        raise ValueError("video_key / video_value must match key / value except in length.")
+    kv_tokens = key.shape[2] + (video_key.shape[2] if split else 0)
     if query_frames < 1 or temporal_window < 1:
         raise ValueError("Positive query_frames and temporal_window are required.")
     if condition_planes is None:
@@ -151,7 +172,8 @@ def local_attention(
     if (
         query.shape[0] != key.shape[0]
         or query.shape[2] != query_frames * n
-        or key.shape[2] != len(windows) * n
+        or kv_tokens != len(windows) * n
+        or key.shape[2] % n
         or query.shape[-1] != key.shape[-1]
         or query.shape[1] % key.shape[1]
     ):
@@ -211,7 +233,12 @@ def local_attention(
             temporal_window,
             kv_plane_mask,
             relative_rope,
+            video_key,
+            video_value,
         )
+    if split:  # the reference paths take one tensor
+        key = torch.cat((key, video_key), dim=2)
+        value = torch.cat((value, video_value), dim=2)
     if relative_rope is not None:
         return _relative_reference(
             query,

@@ -1,8 +1,13 @@
+# Modified in this fork (2026-12-20): with local attention, the condition keys are
+# rotated once per stream (in place, in inference) and the condition and video KV
+# planes are passed to the kernel separately instead of concatenated every frame
+# (same values).
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
@@ -141,6 +146,8 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         self.key_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
         self.value_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
         self.output = nn.Linear(dim, dim)
+        # Inference only: weak reference to the condition key rotated in place.
+        self._rotated_condition = None
 
     def prime_condition(
         self,
@@ -186,17 +193,55 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             video_value = torch.cat((video_cache.value, current_value), dim=2)
 
         next_video_cache = _KVCache(key=video_key, value=video_value)
-        key = torch.cat((condition_cache.key, video_key), dim=2)
-        value = torch.cat((condition_cache.value, video_value), dim=2)
+        condition_planes = condition_cache.key.shape[2] // (grid_size[0] * grid_size[1])
+        if self.spatial_attention is None:
+            key = torch.cat((condition_cache.key, video_key), dim=2)
+            value = torch.cat((condition_cache.value, video_value), dim=2)
+            attended = self._attend(
+                query,
+                key,
+                value,
+                query_rope=query_rope,
+                key_rope=key_rope,
+                grid_size=grid_size,
+                end_condition_keep_mask=end_condition_keep_mask,
+                condition_planes=condition_planes,
+            )
+            return attended, next_video_cache
+        # Local attention reads the condition and video planes in place instead
+        # of a concatenated copy. The condition keys' RoPE positions do not
+        # depend on the frame (temporal position 0, see _build_video_rope), so
+        # in inference they are rotated once, in place in the state's cache,
+        # which belongs to this stream. RoPE is elementwise: the values are the
+        # same as rotating the concatenated keys every frame.
+        condition_tokens = condition_cache.key.shape[2]
+        condition_rope = tuple(table[:condition_tokens] for table in key_rope)
+        if torch.is_grad_enabled():
+            rotated_condition_key = _RotaryEmbedding3D.apply(condition_cache.key, *condition_rope)
+        else:
+            rotated = self._rotated_condition
+            if rotated is None or rotated() is not condition_cache.key:
+                condition_cache.key.copy_(
+                    _RotaryEmbedding3D.apply(condition_cache.key, *condition_rope)
+                )
+                # A weak reference: it marks the tensor as rotated without
+                # keeping a finished window's cache alive.
+                self._rotated_condition = weakref.ref(condition_cache.key)
+            rotated_condition_key = condition_cache.key
+        video_key = _RotaryEmbedding3D.apply(
+            video_key, *(table[condition_tokens:] for table in key_rope)
+        )
         attended = self._attend(
             query,
-            key,
-            value,
+            rotated_condition_key,
+            condition_cache.value,
             query_rope=query_rope,
-            key_rope=key_rope,
+            key_rope=None,
             grid_size=grid_size,
             end_condition_keep_mask=end_condition_keep_mask,
-            condition_planes=condition_cache.key.shape[2] // (grid_size[0] * grid_size[1]),
+            condition_planes=condition_planes,
+            video_key=video_key,
+            video_value=video_value,
         )
         return attended, next_video_cache
 
@@ -250,16 +295,22 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         temporal_window: int = 1,
         relative_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
         end_condition_keep_mask: torch.Tensor | None = None,
+        video_key: torch.Tensor | None = None,
+        video_value: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """With video_key / video_value (already rotated, key_rope None), key /
+        value are the rotated condition planes and the video planes follow."""
         batch_size, _, num_tokens, _ = query.shape
         query = _RotaryEmbedding3D.apply(query, *query_rope)
-        key = _RotaryEmbedding3D.apply(key, *key_rope)
+        if key_rope is not None:
+            key = _RotaryEmbedding3D.apply(key, *key_rope)
+        kv_tokens = key.shape[2] + (video_key.shape[2] if video_key is not None else 0)
         kv_plane_mask = None
         if end_condition_keep_mask is not None:
             if condition_only or condition_planes != 2:
                 raise ValueError("End-condition masking requires two condition planes.")
             plane_ids = torch.arange(
-                key.shape[2] // (grid_size[0] * grid_size[1]), device=query.device
+                kv_tokens // (grid_size[0] * grid_size[1]), device=query.device
             )
             kv_plane_mask = (plane_ids[None, :] != 1) | end_condition_keep_mask[:, None]
         if self.spatial_attention is None and parallel_frames is None:
@@ -290,7 +341,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             if condition_only:
                 windows = (config.condition_self,)
             else:
-                video_planes = key.shape[2] // (height * width) - condition_planes
+                video_planes = kv_tokens // (height * width) - condition_planes
                 windows = (config.start, config.end)[:condition_planes] + (
                     config.video,
                 ) * video_planes
@@ -307,6 +358,8 @@ class _ConditionedGroupedQueryAttention(nn.Module):
                 temporal_window=temporal_window,
                 kv_plane_mask=kv_plane_mask,
                 relative_rope=relative_rope,
+                video_key=video_key,
+                video_value=video_value,
             )
         attended = attended.transpose(1, 2).reshape(
             batch_size,

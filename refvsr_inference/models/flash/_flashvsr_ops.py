@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-20): _RotaryEmbedding3D.apply uses a fused Triton
+# kernel (_rope_triton.py) for CUDA inference, with the same rounding as here.
 """Private Transformer operations used by conditional FlashVSR."""
 
 from __future__ import annotations
@@ -103,6 +105,11 @@ class _RotaryEmbedding3D(nn.Module):
         cosines: torch.Tensor,
         sines: torch.Tensor,
     ) -> torch.Tensor:
+        if tensor.is_cuda:
+            from . import _rope_triton
+
+            if _rope_triton.supported(tensor, cosines, sines):
+                return _rope_triton.rope(tensor, cosines, sines)
         even = tensor[..., 0::2]
         odd = tensor[..., 1::2]
         rotated = torch.empty_like(tensor)

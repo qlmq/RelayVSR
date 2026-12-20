@@ -34,6 +34,7 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
 | `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
 | `--flash-attention` | `bf16` | `int8`: Flash's local attention with INT8 queries and keys and FP16 probabilities and values (CUDA). Windows about 12% faster at 1080p and 4K output; the output changes slightly (about 54 dB PSNR against `bf16`); the GPU keeps INT8/FP16 copies of each window's condition keys and values (about 64 MB at 1080p, 256 MB at 4K output). See [Speed and memory](performance.md#int8-local-attention). |
+| `--wan-linear` | `bf16` | `int8`: the linear layers in Wan's transformer blocks with INT8 weights (one scale per output channel) and INT8 activations (one scale per token) (CUDA). Windows about 15% faster at 1080p and 4K output (27–28% with `--flash-attention int8`); the output changes slightly (about 50 dB PSNR against `bf16`); Wan's block weights take 4.6 instead of 9.2 GiB, so more stays on the GPU and less page-locked CPU memory is needed. Loading takes about 0.5 s longer. See [Speed and memory](performance.md#int8-linear-layers-in-wan). |
 | `--seed` | 42 | |
 | `--device` | `cuda` | |
 | `--cpu-threads` | 8 | CPU threads for PyTorch. |
@@ -97,7 +98,8 @@ limited range` shows the settings used.
 
 ## Memory planning
 
-*Fork.* Wan's 30 transformer blocks hold 9.2 GiB of weights, and their KV
+*Fork.* Wan's 30 transformer blocks hold 9.2 GiB of weights (4.6 GiB with
+`--wan-linear int8`), and their KV
 caches grow with the frame size (11.2 GiB at 960×540 input). Blocks can keep
 their weights, and their KV caches too, in page-locked CPU memory; they are
 copied to the GPU one block at a time, the next one while the current one

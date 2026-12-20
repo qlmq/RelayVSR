@@ -1,5 +1,5 @@
-# Added in this fork (2026-12-20). Licensed under the Apache License, Version 2.0,
-# like the rest of RelayVSR (see LICENSE).
+# Added in this fork (2026-12-20; mixed dtypes and buffers 2026-12-21). Licensed under
+# the Apache License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Stream transformer blocks' weights (and KV caches) from pinned CPU memory.
 
 Wan's 30 blocks hold 9.2 GiB of bf16 weights but run only on keyframes, so
@@ -21,6 +21,8 @@ from dataclasses import dataclass
 
 import torch
 
+_ALIGN = 256  # bytes; each tensor in a packed block starts at a multiple
+
 
 def _cache_argument(args, kwargs):
     """The self_attn_cache argument of a WanTransformerBlock call."""
@@ -34,10 +36,11 @@ class BlockStreamer:
     memory and loads each into a GPU slot just before its forward; for ``i in
     kv_streamed`` (a subset) its WanSelfAttentionKVCache storage as well.
 
-    The blocks' parameters must already be on the CPU in their final dtype
-    (one dtype per block). Each block's parameters are packed into one pinned
-    buffer, so a load is a single copy. While not loaded, a block's parameters
-    point at that pinned buffer.
+    The blocks' parameters and buffers must already be on the CPU in their
+    final dtypes (they may differ: INT8 weights with FP32 scales). Each
+    block's tensors are packed, as bytes, into one pinned buffer, so a load
+    is a single copy. While not loaded, a block's tensors point at that
+    pinned buffer.
     """
 
     def __init__(self, blocks, streamed, device, kv_streamed=()):
@@ -50,25 +53,22 @@ class BlockStreamer:
             raise ValueError("KV caches are streamed only for streamed blocks.")
         self.blocks = blocks
         self.layouts, self.host = {}, {}
-        dtype = None
         for index in self.order:
-            params = list(blocks[index].parameters())
-            if any(p.device.type != "cpu" for p in params):
+            tensors = [*blocks[index].parameters(), *blocks[index].buffers()]
+            if any(t.device.type != "cpu" for t in tensors):
                 raise ValueError("Streamed blocks must start on the CPU.")
-            dtype = dtype or params[0].dtype
-            if any(p.dtype != dtype for p in params):
-                raise ValueError("Streamed blocks must use one dtype.")
-            flat = torch.empty(sum(p.numel() for p in params), dtype=dtype, pin_memory=True)
             layout, offset = [], 0
-            for param in params:
-                count = param.numel()
-                flat[offset : offset + count].copy_(param.data.reshape(-1))
-                layout.append((param, offset, count, param.shape))
-                offset += count
+            for tensor in tensors:
+                size = tensor.numel() * tensor.element_size()
+                layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
+                offset += -(-size // _ALIGN) * _ALIGN
+            flat = torch.empty(offset, dtype=torch.uint8, pin_memory=True)
+            for tensor, start, size, _, _ in layout:
+                flat[start : start + size].copy_(tensor.data.reshape(-1).view(torch.uint8))
             self.layouts[index], self.host[index] = layout, flat
             self._point(index, flat)
         size = max(flat.numel() for flat in self.host.values())
-        self.slots = [torch.empty(size, dtype=dtype, device=self.device) for _ in range(2)]
+        self.slots = [torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(2)]
         self.copy_stream = torch.cuda.Stream(self.device)
         self.slot_free = [torch.cuda.Event(), torch.cuda.Event()]
         for event in self.slot_free:
@@ -89,8 +89,8 @@ class BlockStreamer:
             self.handles.append(block.register_forward_hook(self._after(index), with_kwargs=True))
 
     def _point(self, index, storage):
-        for param, offset, count, shape in self.layouts[index]:
-            param.data = storage[offset : offset + count].view(shape)
+        for tensor, offset, size, dtype, shape in self.layouts[index]:
+            tensor.data = storage[offset : offset + size].view(dtype).view(shape)
 
     def _kv_ready(self, index):
         """True when the block's cache lives in pinned memory (after its first frame)."""

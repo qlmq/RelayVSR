@@ -53,9 +53,9 @@ The estimate for a plan is
 
 ```text
 Wan outside the blocks and Flash             0.29 GiB
-+ resident blocks' weights                   0.305 GiB each
++ resident blocks' weights                   0.305 GiB each (0.153 with --wan-linear int8)
 + resident blocks' KV caches                 tokens per frame × 49,152 bytes each
-+ two weight slots (if any block streams)    2 × 0.305 GiB
++ two weight slots (if any block streams)    2 × a block's weights
 + two KV slots (if any KV cache streams)
 + working memory                             0.19 GiB + 2.386e-4 GiB × tokens per frame
 ```
@@ -153,6 +153,43 @@ Against the `bf16` output (480×270 → 1080p, 241 frames), the difference is
 as large as the rounding differences between PyTorch 2.10 and 2.16. Against a
 ground truth (a 624×360 clip downscaled to 156×90 and upscaled again), PSNR,
 the temporal error and the amount of detail did not change.
+
+## INT8 linear layers in Wan
+
+`--wan-linear int8` does the same for the linear layers in Wan's 30
+transformer blocks, which take about a quarter of a window at 1080p and 4K:
+
+- Weights are quantized to INT8 once, at loading, with one scale per output
+  channel; activations with one scale per token, by a Triton kernel that reads
+  each row once.
+- A Triton kernel multiplies with INT32 accumulation and applies both scales
+  and the bias (and GELU, for the feed-forward's first layer) before writing
+  BF16, so no INT32 product goes through memory. With 256 × 128 tiles it is as
+  fast as cuBLAS's INT8 product alone (`torch._int_mm`), whose INT32 output
+  would still need that second pass: 2.2–2.4× the BF16 linear layers,
+  quantization included.
+- Self-attention's Q, K and V, and cross-attention's K and V, are fused into
+  one product each, so their input is quantized once.
+- The blocks' weights take 4.6 instead of 9.2 GiB. Streamed blocks pack their
+  INT8 weights, FP32 scales and BF16 parameters into one page-locked buffer.
+
+Interleaved runs (80 frames, window medians over 3 rounds, libx264):
+
+| Output | Default | `--wan-linear int8` | with `--flash-attention int8` too | GPU peak (`int8`) |
+|---|---|---|---|---|
+| 1920×1080 | 0.974 s | 0.826 s (−15%) | 0.700 s (−28%) | 10.3 instead of 14.8 GB |
+| 3840×2160 | 3.87 s | 3.30 s (−15%) | 2.83 s (−27%) | the same (15.7 GB) |
+
+At 4K output `auto` still streams the weights of all 30 blocks, but one more
+block's KV cache stays on the GPU, and the page-locked memory falls from 11.0
+to 6.1 GiB. Loading takes about 0.5 s longer (the quantization).
+
+Against the `bf16` output (480×270 → 1080p, 241 frames), the difference is
+50.1 dB PSNR on average (41.5 dB for the worst frame) and SSIM 0.9981; with
+`--flash-attention int8` too, 49.3 dB (41.5 dB) and SSIM 0.9980. Against the
+ground truth test above, PSNR fell by 0.005 dB and the temporal error rose
+by 0.008 (of 7.51), with or without `--flash-attention int8`; the amount of
+detail rose by 0.1%.
 
 ## Other changes that affect speed or memory
 

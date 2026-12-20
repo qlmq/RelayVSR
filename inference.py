@@ -8,7 +8,7 @@
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
-# 2026-12-21: --flash-attention int8.
+# 2026-12-21: --flash-attention int8 and --wan-linear int8.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -88,6 +88,12 @@ def parse_args():
         "slightly, and the GPU keeps INT8/FP16 copies of each window's condition KV)",
     )
     parser.add_argument(
+        "--wan-linear", choices=["bf16", "int8"], default="bf16",
+        help="Linear layers in Wan's transformer blocks: bf16 (default, the original output) "
+        "or int8 (INT8 weights and activations on CUDA: faster keyframes, the output changes "
+        "slightly, and Wan's weights take half the memory)",
+    )
+    parser.add_argument(
         "--progress-json", action="store_true",
         help=f"Also print machine-readable progress lines ('{PROGRESS_PREFIX}{{json}}') "
         "with the events start, temporary, chunk (one per window) and done, and stop "
@@ -163,7 +169,9 @@ def plan_wan_offload(args, device, dtype, encoder):
         if given_blocks or given_kv:
             raise ValueError("--wan-offload-blocks / --wan-offload-kv need a CUDA device.")
         return 0, 0
-    profile = wan_memory_profile(args.wan_checkpoint, args.flash_checkpoint, dtype)
+    profile = wan_memory_profile(
+        args.wan_checkpoint, args.flash_checkpoint, dtype, wan_linear=args.wan_linear
+    )
     height, width = input_size(args.input)
     if given_blocks is not None:
         given_blocks = min(given_blocks, profile["blocks"])
@@ -186,7 +194,7 @@ def plan_wan_offload(args, device, dtype, encoder):
     if plan.pinned:
         # Loading holds the whole checkpoint in RAM while the streamed part is
         # copied to pinned memory; the KV caches are pinned at the first frame.
-        needed = plan.pinned + profile["blocks"] * profile["block_bytes"] + profile["other_bytes"]
+        needed = plan.pinned + profile["checkpoint_bytes"]
         available = psutil.virtual_memory().available
         if needed + 2 * GIB > available:
             raise MemoryError(
@@ -246,6 +254,7 @@ def main(args):
     wan, flash = load_checkpoints(
         args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
+        wan_linear=args.wan_linear,
     )
     if args.flash_attention == "int8":
         flash.use_int8_attention()

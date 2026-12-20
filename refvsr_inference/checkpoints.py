@@ -1,7 +1,8 @@
 # Modified in this fork (2026-12-20): Wan blocks (and their KV caches) can stay in
 # pinned CPU memory and be streamed to the GPU (runtime.offload.BlockStreamer), and
 # wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
-# (2026-12-21: also the Flash variant).
+# (2026-12-21: also the Flash variant). 2026-12-21: optional INT8 linear layers in
+# Wan's blocks (wan_linear="int8").
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -19,7 +20,7 @@ from .runtime.offload import BlockStreamer
 @torch.no_grad()
 def load_checkpoints(
     wan_path, flash_path, *, device="cuda", dtype=torch.bfloat16, wan_streamed_blocks=0,
-    wan_streamed_kv=0,
+    wan_streamed_kv=0, wan_linear="bf16",
 ):
     """Wan includes its prompt; both files include their architecture metadata.
 
@@ -28,7 +29,13 @@ def load_checkpoints(
     (see runtime.offload.BlockStreamer); the rest of Wan lives on the GPU.
     ``wan_streamed_kv``: of those, how many (the last ones) also keep their
     self-attention KV cache in pinned CPU memory.
+    ``wan_linear``: "bf16", or "int8" for INT8 linear layers in Wan's blocks
+    (models.wan._int8_linear; CUDA only).
     """
+    if wan_linear not in ("bf16", "int8"):
+        raise ValueError(f"Unknown Wan linear layer type: {wan_linear}")
+    if wan_linear == "int8" and torch.device(device).type != "cuda":
+        raise ValueError("INT8 Wan linear layers need a CUDA device.")
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
         metadata = handle.metadata() or {}
         if metadata.get("format") != "refvsr-wan-v1":
@@ -72,7 +79,17 @@ def load_checkpoints(
     wan.blocks = blocks
     first_streamed = len(blocks) - streamed
     for index, block in enumerate(blocks):
-        block.to(device=device if index < first_streamed else "cpu", dtype=dtype)
+        if wan_linear == "int8":
+            from .models.wan._int8_linear import quantize_block
+
+            # Quantize on the GPU (fast); streamed blocks then go back to the CPU.
+            quantize_block(block.to(device=device, dtype=dtype))
+            if index >= first_streamed:
+                block.to("cpu")
+        else:
+            block.to(device=device if index < first_streamed else "cpu", dtype=dtype)
+    if wan_linear == "int8":
+        torch.cuda.empty_cache()
     if streamed:
         kv = min(max(int(wan_streamed_kv), 0), streamed)
         wan.block_streamer = BlockStreamer(
@@ -83,24 +100,34 @@ def load_checkpoints(
     return wan, flash
 
 
-def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16):
+def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="bf16"):
     """Sizes for planning GPU memory, from the checkpoint headers only.
 
-    Returns blocks, block_bytes (one Wan block), other_bytes (the rest of Wan
-    and Flash), kv_bytes_per_token (one block's K and V cache for one token of
-    every cached frame) in ``dtype``, flash_variant (its name, e.g. "S").
+    Returns blocks, block_bytes (one Wan block as it runs: in ``dtype``, its
+    linear weights in INT8 with FP32 scales for wan_linear="int8"),
+    other_bytes (the rest of Wan and Flash), kv_bytes_per_token (one block's
+    K and V cache for one token of every cached frame), checkpoint_bytes
+    (both checkpoints in ``dtype``: what loading holds in RAM),
+    flash_variant (its name, e.g. "S").
     """
     size = torch.empty((), dtype=dtype).element_size()
-    block_numel, other_numel = {}, 0
+    quantized = ()
+    if wan_linear == "int8":
+        from .models.wan._int8_linear import QUANTIZED_WEIGHTS as quantized
+    block_bytes, block_numel, other_numel = {}, 0, 0
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
         config = json.loads(handle.metadata()["config"])
         for key in handle.keys():
+            shape = handle.get_slice(key).get_shape()
             numel = 1
-            for extent in handle.get_slice(key).get_shape():
+            for extent in shape:
                 numel *= extent
             if key.startswith("blocks."):
-                index = int(key.split(".")[1])
-                block_numel[index] = block_numel.get(index, 0) + numel
+                index, name = key.split(".", 2)[1:]
+                index = int(index)
+                stored = numel + 4 * shape[0] if name in quantized else numel * size
+                block_bytes[index] = block_bytes.get(index, 0) + stored
+                block_numel += numel
             else:
                 other_numel += numel
     with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
@@ -113,9 +140,10 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16):
     window = int(config.get("temporal_context_frames") or 4)
     inner = int(config["num_attention_heads"]) * int(config["attention_head_dim"])
     return {
-        "blocks": len(block_numel),
-        "block_bytes": max(block_numel.values()) * size,
+        "blocks": len(block_bytes),
+        "block_bytes": max(block_bytes.values()),
         "other_bytes": other_numel * size,
         "kv_bytes_per_token": 2 * window * inner * size,
+        "checkpoint_bytes": (block_numel + other_numel) * size,
         "flash_variant": flash_variant,
     }

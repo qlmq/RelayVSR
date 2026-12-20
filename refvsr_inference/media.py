@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 from fractions import Fraction
 from pathlib import Path
 
@@ -36,6 +37,73 @@ def input_fps(path, override=None):
     return fps
 
 
+def _is_image_input(path):
+    return path.is_dir() or path.suffix.lower() in IMAGE_SUFFIXES
+
+
+def _image_paths(path):
+    if not path.is_dir():
+        return [path]
+    return sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+
+
+class FrameCount:
+    """Number of frames in an input, for progress reports.
+
+    Exact at once for frame directories and for containers that store it (mp4,
+    mov). Other videos (mkv, ...) are counted on a background thread by reading
+    their packets without decoding them; until that finishes the count is
+    estimated from duration x frame rate. Failures leave the count unknown.
+    """
+
+    def __init__(self, path):
+        path = Path(path)
+        self.exact = self.estimate = None
+        try:
+            if _is_image_input(path):
+                self.exact = len(_image_paths(path))
+                return
+            with av.open(str(path)) as container:
+                stream = _video_stream(container)
+                if stream.frames > 0:
+                    self.exact = int(stream.frames)
+                    return
+                rate = stream.average_rate or stream.guessed_rate
+                if stream.duration is not None and stream.time_base is not None:
+                    seconds = float(stream.duration * stream.time_base)
+                elif container.duration is not None:
+                    seconds = container.duration / av.time_base
+                else:
+                    seconds = None
+                if rate and seconds:
+                    self.estimate = max(1, round(seconds * float(rate)))
+        except Exception:
+            return
+        threading.Thread(
+            target=self._count_packets, args=(path,), name="frame-count", daemon=True
+        ).start()
+
+    def _count_packets(self, path):
+        try:
+            with av.open(str(path)) as container:
+                stream = _video_stream(container)
+                count = sum(1 for packet in container.demux(stream) if packet.size)
+        except Exception:
+            return
+        if count:
+            self.exact = count
+
+    def total(self, *, start_frame=0, max_frames=None):
+        """(frames to expect from iter_frames with these arguments, exact?)."""
+        exact = self.exact is not None
+        count = self.exact if exact else self.estimate
+        if count is not None:
+            count = max(0, count - start_frame)
+        if max_frames is not None and (count is None or count > max_frames):
+            return max_frames, exact and count is not None
+        return count, exact
+
+
 def iter_frames(path, *, max_frames=None, start_frame=0):
     path = Path(path)
     if not path.exists():
@@ -44,12 +112,7 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
         raise ValueError("Require start_frame >= 0 and max_frames >= 1.")
 
     def images():
-        paths = (
-            sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
-            if path.is_dir()
-            else [path]
-        )
-        for image_path in paths:
+        for image_path in _image_paths(path):
             with Image.open(image_path) as image:
                 yield np.asarray(image.convert("RGB")).copy()
 
@@ -60,7 +123,7 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
             for frame in container.decode(stream):
                 yield frame.to_ndarray(format="rgb24")
 
-    source = images() if path.is_dir() or path.suffix.lower() in IMAGE_SUFFIXES else video()
+    source = images() if _is_image_input(path) else video()
     count = 0
     try:
         for index, rgb in enumerate(source):

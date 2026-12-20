@@ -1,6 +1,7 @@
 # Modified in this fork (2026-12-20): Wan blocks (and their KV caches) can stay in
 # pinned CPU memory and be streamed to the GPU (runtime.offload.BlockStreamer), and
-# wan_memory_profile() reads the sizes used to plan that from the checkpoint headers.
+# wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
+# (2026-12-21: also the Flash variant).
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -87,7 +88,7 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16):
 
     Returns blocks, block_bytes (one Wan block), other_bytes (the rest of Wan
     and Flash), kv_bytes_per_token (one block's K and V cache for one token of
-    every cached frame) in ``dtype``.
+    every cached frame) in ``dtype``, flash_variant (its name, e.g. "S").
     """
     size = torch.empty((), dtype=dtype).element_size()
     block_numel, other_numel = {}, 0
@@ -103,6 +104,7 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16):
             else:
                 other_numel += numel
     with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
+        flash_variant = json.loads(handle.metadata()["config"]).get("variant", "S")
         for key in handle.keys():
             numel = 1
             for extent in handle.get_slice(key).get_shape():
@@ -115,4 +117,5 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16):
         "block_bytes": max(block_numel.values()) * size,
         "other_bytes": other_numel * size,
         "kv_bytes_per_token": 2 * window * inner * size,
+        "flash_variant": flash_variant,
     }

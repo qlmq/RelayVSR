@@ -1,7 +1,7 @@
 # Modified in this fork (2026-12-20): with local attention, the condition keys are
 # rotated once per stream (in place, in inference) and the condition and video KV
 # planes are passed to the kernel separately instead of concatenated every frame
-# (same values).
+# (same values). 2026-12-21: optional INT8 local attention (use_int8_attention).
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -148,6 +148,11 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         self.output = nn.Linear(dim, dim)
         # Inference only: weak reference to the condition key rotated in place.
         self._rotated_condition = None
+        # INT8 local attention (inference, see FlashVSRConditionNet.use_int8_attention)
+        # and its per-window condition KV: (weak reference to the condition key,
+        # key shift, INT8 keys, their scales, FP16 values).
+        self.int8_attention = False
+        self._int8_condition = None
 
     def prime_condition(
         self,
@@ -208,6 +213,24 @@ class _ConditionedGroupedQueryAttention(nn.Module):
                 condition_planes=condition_planes,
             )
             return attended, next_video_cache
+        if (
+            self.int8_attention
+            and not torch.is_grad_enabled()
+            and query.is_cuda
+            and self.head_dim == 64
+        ):
+            attended = self._attend_int8(
+                query,
+                video_key,
+                video_value,
+                condition_cache=condition_cache,
+                query_rope=query_rope,
+                key_rope=key_rope,
+                grid_size=grid_size,
+                condition_planes=condition_planes,
+                end_condition_keep_mask=end_condition_keep_mask,
+            )
+            return attended, next_video_cache
         # Local attention reads the condition and video planes in place instead
         # of a concatenated copy. The condition keys' RoPE positions do not
         # depend on the frame (temporal position 0, see _build_video_rope), so
@@ -244,6 +267,84 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             video_value=video_value,
         )
         return attended, next_video_cache
+
+    def _attend_int8(
+        self,
+        query: torch.Tensor,
+        video_key: torch.Tensor,
+        video_value: torch.Tensor,
+        *,
+        condition_cache: _KVCache,
+        query_rope: tuple[torch.Tensor, torch.Tensor],
+        key_rope: tuple[torch.Tensor, torch.Tensor],
+        grid_size: tuple[int, int],
+        condition_planes: int,
+        end_condition_keep_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Local attention with INT8 Q/K and FP16 P/V (not bit-identical).
+
+        Q and the video keys are rotated and quantized per token in one kernel.
+        The condition KV, fixed for a window, is rotated and quantized once.
+        Every key has the condition keys' mean subtracted first: subtracting
+        the same vector from all keys leaves each query's softmax unchanged,
+        and centred keys use the INT8 range better (as in SageAttention).
+        """
+        from ._local_attention_triton import triton_local_attention_int8
+        from ._rope_triton import quantize, rope_quantize
+
+        condition_tokens = condition_cache.key.shape[2]
+        prepared = self._int8_condition
+        if prepared is None or prepared[0]() is not condition_cache.key:
+            self._int8_condition = prepared = None  # free the last window's first
+            rotated = _RotaryEmbedding3D.apply(
+                condition_cache.key, *(table[:condition_tokens] for table in key_rope)
+            )
+            shift = rotated.float().mean(dim=2)
+            key, key_scale = quantize(rotated, shift)
+            del rotated
+            prepared = (
+                weakref.ref(condition_cache.key),
+                shift,
+                key,
+                key_scale,
+                condition_cache.value.to(torch.float16).contiguous(),
+            )
+            self._int8_condition = prepared
+        _, shift, key, key_scale, value = prepared
+        query, query_scale = rope_quantize(query, *query_rope)
+        video_key, video_key_scale = rope_quantize(
+            video_key, *(table[condition_tokens:] for table in key_rope), shift=shift
+        )
+        height, width = grid_size
+        planes = condition_planes + video_key.shape[2] // (height * width)
+        kv_plane_mask = None
+        if end_condition_keep_mask is not None:
+            if condition_planes != 2:
+                raise ValueError("End-condition masking requires two condition planes.")
+            plane_ids = torch.arange(planes, device=query.device)
+            kv_plane_mask = (plane_ids[None, :] != 1) | end_condition_keep_mask[:, None]
+        config = self.spatial_attention
+        windows = (config.start, config.end)[:condition_planes] + (config.video,) * (
+            planes - condition_planes
+        )
+        attended = triton_local_attention_int8(
+            query,
+            query_scale,
+            key,
+            key_scale,
+            value,
+            video_key,
+            video_key_scale,
+            video_value.to(torch.float16).contiguous(),
+            height,
+            width,
+            windows,
+            kv_plane_mask,
+            out_dtype=video_value.dtype,
+        )
+        batch_size, _, num_tokens, _ = query.shape
+        attended = attended.transpose(1, 2).reshape(batch_size, num_tokens, self.dim)
+        return self.output(attended)
 
     def _project(
         self,
@@ -819,6 +920,24 @@ class FlashVSRConditionNet(nn.Module):
         self.condition_rgb_projection = nn.Linear(spatial_head_dim, output_channels)
         nn.init.zeros_(self.residual_projection.weight)
         nn.init.zeros_(self.residual_projection.bias)
+
+    def use_int8_attention(self, enabled: bool = True) -> None:
+        """Inference: INT8 Q/K and FP16 P/V in the video frames' local attention
+        (about 1.55x faster attention; changes the output slightly)."""
+        for module in self.modules():
+            if isinstance(module, _ConditionedGroupedQueryAttention):
+                module.int8_attention = enabled
+                module._int8_condition = None
+
+    @staticmethod
+    def int8_attention_bytes(variant: str, tokens: int) -> int:
+        """GPU memory use_int8_attention keeps for a window's condition KV
+        (INT8 keys, FP32 scales, FP16 values of two planes in every layer),
+        for ``tokens`` Flash tokens per frame."""
+        spec = FlashVSRConditionNet.VARIANTS[variant]
+        head_dim = spec.dim // spec.num_heads
+        per_token = spec.num_kv_groups * (head_dim + 4 + 2 * head_dim)
+        return spec.depth * 2 * tokens * per_token
 
     @classmethod
     def from_variant(

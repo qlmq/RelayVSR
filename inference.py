@@ -8,6 +8,7 @@
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
+# 2026-12-21: --flash-attention int8.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -34,6 +35,7 @@ from refvsr_inference.checkpoints import load_checkpoints, wan_memory_profile  #
 from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
 from refvsr_inference.media import FrameCount, VideoWriter, input_fps, input_size, iter_frames  # noqa: E402
+from refvsr_inference.models.flash.model import FlashVSRConditionNet  # noqa: E402
 from refvsr_inference.models.wan.sampling import WanVSRPipeline  # noqa: E402
 from refvsr_inference.runtime.offload import GIB, nvenc_bytes, plan_offload, wan_tokens_per_frame  # noqa: E402
 from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame  # noqa: E402
@@ -78,6 +80,12 @@ def parse_args():
         "--wan-offload-kv", type=offload_count, default="auto",
         help="Of those, how many also keep their KV cache in CPU memory (needed for 4K "
         "output on 16 GB) (default: auto)",
+    )
+    parser.add_argument(
+        "--flash-attention", choices=["bf16", "int8"], default="bf16",
+        help="Flash's local attention: bf16 (default, the original output) or int8 "
+        "(INT8 Q/K and FP16 P/V on CUDA: about 10%% faster per frame, the output changes "
+        "slightly, and the GPU keeps INT8/FP16 copies of each window's condition KV)",
     )
     parser.add_argument(
         "--progress-json", action="store_true",
@@ -163,9 +171,13 @@ def plan_wan_offload(args, device, dtype, encoder):
         given_kv = min(given_kv, given_blocks if given_blocks is not None else profile["blocks"])
     free, _ = torch.cuda.mem_get_info(device)
     reserve = nvenc_bytes(4 * height, 4 * width) if encoder.spec.family == "nvenc" else 0
+    other = profile["other_bytes"]
+    if args.flash_attention == "int8":
+        flash_tokens = -(-height // 4) * -(-width // 4)
+        other += FlashVSRConditionNet.int8_attention_bytes(profile["flash_variant"], flash_tokens)
     plan = plan_offload(
         height=height, width=width, blocks=profile["blocks"],
-        block_bytes=profile["block_bytes"], other_bytes=profile["other_bytes"],
+        block_bytes=profile["block_bytes"], other_bytes=other,
         kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width),
         dtype_bytes=torch.empty((), dtype=dtype).element_size(), free_bytes=free,
         reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
@@ -235,6 +247,8 @@ def main(args):
         args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
     )
+    if args.flash_attention == "int8":
+        flash.use_int8_attention()
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
         sampling={

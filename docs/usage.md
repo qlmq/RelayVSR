@@ -33,6 +33,7 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. |
 | `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
 | `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
+| `--flash-attention` | `bf16` | `int8`: Flash's local attention with INT8 queries and keys and FP16 probabilities and values (CUDA). Windows about 12% faster at 1080p and 4K output; the output changes slightly (about 54 dB PSNR against `bf16`); the GPU keeps INT8/FP16 copies of each window's condition keys and values (about 64 MB at 1080p, 256 MB at 4K output). See [Speed and memory](performance.md#int8-local-attention). |
 | `--seed` | 42 | |
 | `--device` | `cuda` | |
 | `--cpu-threads` | 8 | CPU threads for PyTorch. |

@@ -120,6 +120,40 @@ medians over 3 rounds:
 The GPU memory peak is unchanged; the page-locked output buffers take 6
 frames of host memory (150 MB at 4K, 300 MB for 10-bit).
 
+## INT8 local attention
+
+`--flash-attention int8` trades a slight change of the output for speed. Flash's
+local attention takes about 39% of a window at 1080p and a third at 4K. On
+GeForce GPUs, tensor cores run BF16 and FP16 with FP32 accumulation at half
+rate, but INT8 with INT32 accumulation at full rate, so:
+
+- Queries and keys are quantized to INT8 with one scale per token (the dot
+  products are exact integers). The queries and the current frames' keys are
+  rotated (RoPE) and quantized in one kernel; the condition keys, fixed for a
+  window, once per window.
+- Every key has the condition keys' mean subtracted first. Subtracting the same
+  vector from all keys leaves each query's softmax unchanged, and centred keys
+  use the INT8 range better (as in SageAttention).
+- Probabilities and values are FP16 with FP16 accumulation within a block of
+  64 keys (FP32 across blocks), and the query tile is 8 × 16 instead of 4 × 16.
+- The kernel is 1.55× (1080p) to 1.6× (4K) as fast as the BF16 one.
+
+Interleaved runs (80 frames, window medians over 3 rounds, libx264):
+
+| Output | `bf16` | `int8` | GPU peak |
+|---|---|---|---|
+| 1920×1080 | 0.970 s | 0.851 s (−12%) | +0.1 GB |
+| 3840×2160 | 3.87 s | 3.41 s (−12%) | +0.2 GB |
+
+The INT8/FP16 copies of a window's condition keys and values take about 64 MB
+at 1080p and 256 MB at 4K output; `auto` plans for them.
+
+Against the `bf16` output (480×270 → 1080p, 241 frames), the difference is
+53.8 dB PSNR on average (49.4 dB for the worst frame) and SSIM 0.9992, about
+as large as the rounding differences between PyTorch 2.10 and 2.16. Against a
+ground truth (a 624×360 clip downscaled to 156×90 and upscaled again), PSNR,
+the temporal error and the amount of detail did not change.
+
 ## Other changes that affect speed or memory
 
 | Change | Effect |

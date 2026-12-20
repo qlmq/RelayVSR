@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from .color import RGBDecoder, YUVEncoderInput
 from .encoding import CONTAINER_FORMATS, VideoEncoder
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -122,8 +123,9 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
         with av.open(str(path)) as container:
             stream = _video_stream(container)
             stream.codec_context.thread_count = 1
+            to_rgb = RGBDecoder()
             for frame in container.decode(stream):
-                yield frame.to_ndarray(format="rgb24")
+                yield to_rgb(frame)
 
     source = images() if _is_image_input(path) else video()
     count = 0
@@ -144,12 +146,14 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
 class VideoWriter:
     """Writes RGB frames to a temporary file next to ``path`` and moves it into
     place only when the video is complete. The container follows the suffix
-    (.mp4, .mov, .mkv); frames are uint8 RGB, or uint16 RGB for 10-bit output."""
+    (.mp4, .mov, .mkv); frames are uint8 RGB, or uint16 RGB with white at
+    color.RGB48_WHITE for 10-bit output, written as BT.709 limited range."""
 
     def __init__(self, path, fps, encoder=None):
         self.path, self.fps = Path(path), fps
         self.encoder = encoder or VideoEncoder()
         self.container = self.stream = None
+        self.to_yuv = YUVEncoderInput(self.encoder.encoder_pixel_format)
         self.frames = 0
 
     def __enter__(self):
@@ -169,8 +173,7 @@ class VideoWriter:
 
     def write(self, frame):
         rgb = frame.numpy() if isinstance(frame, torch.Tensor) else frame
-        source = {np.dtype(np.uint8): "rgb24", np.dtype(np.uint16): "rgb48le"}.get(rgb.dtype)
-        if rgb.ndim != 3 or rgb.shape[-1] != 3 or source is None:
+        if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype not in (np.uint8, np.uint16):
             raise ValueError("Expected uint8 or uint16 RGB [H,W,3].")
         h, w = rgb.shape[:2]
         if self.stream is None:
@@ -180,7 +183,12 @@ class VideoWriter:
                 self.stream.codec_context.codec_tag = "hvc1"  # for Apple players
         if (h, w) != (self.stream.height, self.stream.width):
             raise ValueError("Output dimensions changed.")
-        for packet in self.stream.encode(av.VideoFrame.from_ndarray(rgb, format=source)):
+        yuv = self.to_yuv(rgb)
+        # The filter graph's frames carry its 1/1000 time base: number them in
+        # the encoder's, 1/fps (add_stream's rate), instead.
+        yuv.time_base = 1 / Fraction(self.fps)
+        yuv.pts = self.frames
+        for packet in self.stream.encode(yuv):
             self.container.mux(packet)
         self.frames += 1
 

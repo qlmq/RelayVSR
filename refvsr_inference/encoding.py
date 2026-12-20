@@ -14,6 +14,8 @@ from pathlib import Path
 import av
 import numpy as np
 
+from .color import tag_bt709
+
 X26X_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
@@ -211,6 +213,7 @@ class VideoEncoder:
         context.pix_fmt = self.encoder_pixel_format
         context.options = self.options()
         context.thread_count = self.spec.threads
+        tag_bt709(context)
 
     def preflight(self, fps):
         """Encode one small frame, so an unusable encoder (no NVENC GPU, bad

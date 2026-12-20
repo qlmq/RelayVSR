@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 
 from refvsr_inference.checkpoints import load_checkpoints
+from refvsr_inference.color import RGB48_WHITE, probe_colors
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args
 from refvsr_inference.media import FrameCount, VideoWriter, input_fps, iter_frames
 from refvsr_inference.models.wan.sampling import WanVSRPipeline
@@ -120,7 +121,16 @@ def main(args):
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
     encoder.preflight(fps)
-    print_line(f"Encoder: {encoder.describe()}")
+    print_line(f"Encoder: {encoder.describe()}, BT.709 limited range")
+    colors, hdr = probe_colors(args.input)
+    if colors is not None:
+        print_line(f"Input colors: {colors}")
+    if hdr is not None:
+        sys.stderr.write(
+            f"Warning: the input is HDR ({hdr}); it is processed as SDR and written as "
+            "BT.709 SDR, so its colors and brightness will be wrong.\n"
+        )
+        sys.stderr.flush()
     count = FrameCount(args.input)
 
     def frame_total(produced=0):
@@ -177,8 +187,8 @@ def main(args):
             for result in stream.frames(packets):
                 if encoder.high_bit_depth:
                     # 16-bit RGB, so the 10-bit encode is not limited to 8-bit steps.
-                    rgb = result.rgb[0].float().add_(1).mul_(65535 / 2)
-                    rgb = rgb.round_().clamp_(0, 65535).to(torch.uint16)
+                    rgb = result.rgb[0].float().add_(1).mul_(RGB48_WHITE / 2)
+                    rgb = rgb.round_().clamp_(0, RGB48_WHITE).to(torch.uint16)
                 else:
                     rgb = result.rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
                 writer.write(rgb.permute(1, 2, 0).contiguous().cpu())

@@ -1,4 +1,4 @@
-"""Incremental RGB input and atomic MP4 output, with rational frame rates."""
+"""Incremental RGB input and atomic video output, with rational frame rates."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import av
 import numpy as np
 import torch
 from PIL import Image
+
+from .encoding import CONTAINER_FORMATS, VideoEncoder
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -140,35 +142,45 @@ def iter_frames(path, *, max_frames=None, start_frame=0):
 
 
 class VideoWriter:
-    def __init__(self, path, fps):
+    """Writes RGB frames to a temporary file next to ``path`` and moves it into
+    place only when the video is complete. The container follows the suffix
+    (.mp4, .mov, .mkv); frames are uint8 RGB, or uint16 RGB for 10-bit output."""
+
+    def __init__(self, path, fps, encoder=None):
         self.path, self.fps = Path(path), fps
+        self.encoder = encoder or VideoEncoder()
         self.container = self.stream = None
         self.frames = 0
 
     def __enter__(self):
+        suffix = self.path.suffix.lower()
+        if suffix not in CONTAINER_FORMATS:
+            raise ValueError(f"Output must end with {' / '.join(CONTAINER_FORMATS)}.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = tempfile.NamedTemporaryFile(
-            prefix=".refvsr-", suffix=".mp4", dir=self.path.parent, delete=False
+            prefix=".refvsr-", suffix=suffix, dir=self.path.parent, delete=False
         )
         self.temporary = Path(handle.name)
         handle.close()
-        self.container = av.open(str(self.temporary), mode="w", format="mp4")
+        self.container = av.open(
+            str(self.temporary), mode="w", format=CONTAINER_FORMATS[suffix]
+        )
         return self
 
     def write(self, frame):
         rgb = frame.numpy() if isinstance(frame, torch.Tensor) else frame
-        if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.dtype != np.uint8:
-            raise ValueError("Expected uint8 RGB [H,W,3].")
+        source = {np.dtype(np.uint8): "rgb24", np.dtype(np.uint16): "rgb48le"}.get(rgb.dtype)
+        if rgb.ndim != 3 or rgb.shape[-1] != 3 or source is None:
+            raise ValueError("Expected uint8 or uint16 RGB [H,W,3].")
         h, w = rgb.shape[:2]
         if self.stream is None:
-            self.stream = self.container.add_stream("libx264", rate=self.fps)
-            self.stream.height, self.stream.width = h, w
-            self.stream.pix_fmt = "yuv420p" if h % 2 == w % 2 == 0 else "yuv444p"
-            self.stream.options = {"crf": "18", "preset": "fast"}
-            self.stream.codec_context.thread_count = 1
+            self.stream = self.container.add_stream(self.encoder.codec, rate=self.fps)
+            self.encoder.configure(self.stream.codec_context, w, h)
+            if self.encoder.hevc and self.path.suffix.lower() in (".mp4", ".mov"):
+                self.stream.codec_context.codec_tag = "hvc1"  # for Apple players
         if (h, w) != (self.stream.height, self.stream.width):
             raise ValueError("Output dimensions changed.")
-        for packet in self.stream.encode(av.VideoFrame.from_ndarray(rgb, format="rgb24")):
+        for packet in self.stream.encode(av.VideoFrame.from_ndarray(rgb, format=source)):
             self.container.mux(packet)
         self.frames += 1
 

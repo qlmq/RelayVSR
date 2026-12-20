@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 
 from refvsr_inference.checkpoints import load_checkpoints
+from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args
 from refvsr_inference.media import FrameCount, VideoWriter, input_fps, iter_frames
 from refvsr_inference.models.wan.sampling import WanVSRPipeline
 from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame
@@ -27,7 +28,10 @@ def parse_args():
         "--input", type=Path, default=project_root / "assets" / "demo" / "input.mp4",
         help="Video or ordered frame directory (default: assets/demo/input.mp4)",
     )
-    parser.add_argument("--output", type=Path, required=True, help="Output MP4")
+    parser.add_argument(
+        "--output", type=Path, required=True,
+        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1)",
+    )
     weights = project_root / "weights"
     parser.add_argument(
         "--wan-checkpoint", type=Path, default=weights / "wan.safetensors",
@@ -52,6 +56,7 @@ def parse_args():
         "with the events start, temporary, chunk (one per window) and done, and stop "
         f"like Ctrl+C (exit status {CANCELED_EXIT_CODE}) when a 'cancel' line arrives on stdin",
     )
+    add_video_encoder_args(parser)
     return parser.parse_args()
 
 
@@ -103,8 +108,8 @@ def print_line(text):
 def main(args):
     if args.window_size < 2 or args.cpu_threads < 1:
         raise ValueError("Require window-size >= 2 and cpu-threads >= 1.")
-    if args.output.suffix.lower() != ".mp4":
-        raise ValueError("Output must end with .mp4.")
+    encoder = VideoEncoder.from_args(args)
+    encoder.validate(args.output)
     if args.output.resolve() == args.input.resolve():
         raise ValueError("Input and output must differ.")
     if args.output.exists() and not args.overwrite:
@@ -114,6 +119,8 @@ def main(args):
             raise FileNotFoundError(f"RelayVSR checkpoint not found: {checkpoint}")
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
+    encoder.preflight(fps)
+    print_line(f"Encoder: {encoder.describe()}")
     count = FrameCount(args.input)
 
     def frame_total(produced=0):
@@ -164,11 +171,16 @@ def main(args):
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
     try:
-        with VideoWriter(args.output, fps) as writer:
+        with VideoWriter(args.output, fps, encoder) as writer:
             emit_progress(emit, "temporary", path=str(writer.temporary))
             window, window_frames, window_started = 0, 0, time.perf_counter()
             for result in stream.frames(packets):
-                rgb = result.rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
+                if encoder.high_bit_depth:
+                    # 16-bit RGB, so the 10-bit encode is not limited to 8-bit steps.
+                    rgb = result.rgb[0].float().add_(1).mul_(65535 / 2)
+                    rgb = rgb.round_().clamp_(0, 65535).to(torch.uint16)
+                else:
+                    rgb = result.rgb[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
                 writer.write(rgb.permute(1, 2, 0).contiguous().cpu())
                 window_frames += 1
                 if result.index != result.window_end:

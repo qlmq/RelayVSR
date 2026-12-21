@@ -167,6 +167,29 @@ and refuses allocations beyond it with RAM to spare; NVENC then fails to open
 Page-locked buffers are now registered at their exact size: PyTorch's
 `pin_memory=True` rounds each up to a power of two, about 6 GiB more at 4K.
 
+## SVT-AV1
+
+960×540 → 3840×2160 and 480×270 → 1920×1080, 230 frames, all four `int8`,
+`--window-size 24`, `medium` range, 32 threads. The time includes writing out the
+frames the encoder still holds; "reserved" is what SVT-AV1 allocates when it opens:
+
+| Output | Codec | Time | Frames/s | Reserved | RAM peak of the process |
+|---|---|---|---|---|---|
+| 4K | `libsvtav1`, preset 2 | 114 s | 2.0 | 11.4 GiB | 17.9 GiB |
+| 4K | `libsvtav1`, preset 6 | 36 s | 6.3 | 8.7 GiB | 15.3 GiB |
+| 4K | `hevc_nvenc` | 26 s | 8.8 | — | — |
+| 1080p | `libsvtav1`, preset 2 | 31 s | 7.4 | 3.2 GiB | — |
+| 1080p | `libsvtav1`, preset 6 | 10 s | 23 | 2.4 GiB | — |
+| 1080p | `libx264` | 8 s | 28 | — | — |
+
+At 4K with preset 2 the encoder took frames as fast as they came for the first
+139, then the windows waited for it (2.3 → 10–12 s) with the RAM constant, and 58 s
+passed between the last progress line and the end.
+
+A cancel does not wait for the encoder: freeing SVT-AV1 halfway took 50–80 s at
+4K, so the encoder is left to end with the process (exit within 3.2 s, during the
+encode and while the last frames are written out).
+
 ## Where the time goes
 
 A window spends about 0.43 s in Wan (one reference frame) and 15 × 40 ms in

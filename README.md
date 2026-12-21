@@ -52,8 +52,8 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
   BT.601 for everything and wrote no tags, which shifted hues in HD players).
-- **Encoding:** libx264 as in the original by default; libx265, NVENC HEVC /
-  H.264 / AV1 and lossless FFV1, 10-bit output, `.mp4` / `.mov` / `.mkv`.
+- **Encoding:** libx264 as in the original by default; libx265, SVT-AV1,
+  NVENC HEVC / H.264 / AV1 and lossless FFV1, 10-bit output, `.mp4` / `.mov` / `.mkv`.
   Encoding runs on its own thread, next to the GPU work.
 - **For front ends:** a progress line per window, and with `--progress-json`
   machine-readable events and cancellation through stdin.

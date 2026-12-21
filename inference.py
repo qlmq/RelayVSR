@@ -11,7 +11,7 @@
 # 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8,
 # --wan-attention int8 and --flash-attention-range; Flash's frames replayed as a CUDA
 # graph with INT8 attention; the 2x model (--model-scale 2); --height,
-# which chooses the model and resizes the input for it.
+# which chooses the model and resizes the input for it; SVT-AV1 in the memory check.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -77,7 +77,7 @@ def parse_args():
     )
     parser.add_argument(
         "--output", type=Path, required=True,
-        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1)",
+        help="Output video: .mp4, .mov or .mkv (ffv1: .mkv only; AV1: not .mov)",
     )
     parser.add_argument(
         "--height", type=output_height,
@@ -307,11 +307,15 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         stride=stride,
     )
     available = psutil.virtual_memory().available
+    encoding = encoder.memory_bytes(scale * height, scale * width)
 
     def ram_needed(plan):
         # Loading holds the whole checkpoint in RAM while the streamed part is
         # copied to pinned memory; the KV caches are pinned at the first frame.
-        return plan.pinned + profile["checkpoint_bytes"] if plan.pinned else 0
+        # The encoder opens after that.
+        if not plan.pinned:
+            return encoding
+        return plan.pinned + max(profile["checkpoint_bytes"], encoding)
 
     plan = None
     if None in (given_blocks, given_kv):
@@ -325,11 +329,12 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     needed = ram_needed(plan)
     if needed and needed + 2 * GIB > available:
         raise MemoryError(
-            f"Streaming Wan from CPU memory needs about {needed / GIB:.1f} GiB of RAM; "
+            f"{'Streaming Wan from CPU memory' if plan.pinned else encoder.codec} needs about "
+            f"{needed / GIB:.1f} GiB of RAM; "
             f"{available / GIB:.1f} GiB is available."
         )
     commit = available_commit()
-    needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + PROCESS_MEMORY
+    needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + encoding + PROCESS_MEMORY
     if commit is not None and needed > commit:
         raise MemoryError(
             f"This run needs about {needed / GIB:.0f} GiB of virtual memory (RAM and page file; "

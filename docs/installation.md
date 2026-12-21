@@ -46,8 +46,8 @@ source .venv/bin/activate     # Linux
 Do not use `uv run` without `--extra cu132`: it syncs the environment first and,
 without the extra, would replace the CUDA build of PyTorch with the CPU one.
 
-PyAV's wheels include FFmpeg with libx264, libx265, FFV1 and the NVENC
-encoders, so no separate FFmpeg is needed. NVENC needs an NVIDIA GPU with the
+PyAV's wheels include FFmpeg with libx264, libx265, SVT-AV1, FFV1 and the
+NVENC encoders, so no separate FFmpeg is needed. NVENC needs an NVIDIA GPU with the
 encoder (AV1 from the RTX 40 series on).
 
 ## Model files

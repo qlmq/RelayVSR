@@ -2,14 +2,17 @@
 # input_size(), color-managed decoding and encoding (color.py), the output codec
 # choice (encoding.py), .mp4 / .mov / .mkv output, encoding on a background thread,
 # decoding ahead on a background thread into pinned memory, and asynchronous
-# GPU -> CPU copies of output frames. 2026-12-21: input_pixel_aspect().
+# GPU -> CPU copies of output frames. 2026-12-21: input_pixel_aspect(), and the
+# encoder is flushed on the background thread, so a cancel can interrupt it.
 """Incremental RGB input and atomic video output, with rational frame rates."""
 
 from __future__ import annotations
 
+import ctypes
 import queue
 import tempfile
 import threading
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -251,6 +254,12 @@ class VideoWriter:
     A CUDA frame is copied into a reused page-locked buffer on a separate
     stream, without waiting for the GPU: the thread waits for the copy, so the
     caller can queue the next frame's work while this one finishes.
+
+    The thread also flushes the encoder at the end, so a cancel works there.
+    The CPU encoders cannot always be stopped quickly: freeing SVT-AV1 waits
+    for all the frames it holds (80 s for 40 frames at 4K). After an error or
+    a cancel the encoder is therefore left running if it does not return
+    within a second, and never freed; it ends with the process.
     """
 
     QUEUE_FRAMES = 4
@@ -265,6 +274,7 @@ class VideoWriter:
         self.error = None
         self.queue = queue.Queue(maxsize=self.QUEUE_FRAMES)
         self.stop = threading.Event()
+        self.muxing = threading.Lock()  # guards the container against a late packet
         self.thread = None
         self.copy_stream = None
         self.buffers = None  # free page-locked buffers for CUDA frames
@@ -346,6 +356,7 @@ class VideoWriter:
                 except queue.Empty:
                     continue
                 if rgb is None:
+                    self._flush()
                     return
                 if isinstance(rgb, tuple):  # a CUDA frame being copied
                     buffer, copied = rgb
@@ -362,6 +373,8 @@ class VideoWriter:
         if self.stream is None:
             self.stream = self.container.add_stream(self.encoder.codec, rate=self.fps)
             self.encoder.configure(self.stream.codec_context, w, h)
+            # Never freed unless _flush() finishes; see the class.
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(self.stream.codec_context))
             if self.encoder.hevc and self.path.suffix.lower() in (".mp4", ".mov"):
                 self.stream.codec_context.codec_tag = "hvc1"  # for Apple players
         if (h, w) != (self.stream.height, self.stream.width):
@@ -372,11 +385,28 @@ class VideoWriter:
         yuv.time_base = 1 / Fraction(self.fps)
         yuv.pts = self.encoded
         for packet in self.stream.encode(yuv):
-            self.container.mux(packet)
+            self._mux(packet)
         self.encoded += 1
 
-    def _join(self):
+    def _mux(self, packet):
+        with self.muxing:
+            if not self.stop.is_set():
+                self.container.mux(packet)
+
+    def _flush(self):
+        if self.stream is None:
+            return
+        for packet in self.stream.encode_lazy():
+            self._mux(packet)
+            if self.stop.is_set():
+                return
+        ctypes.pythonapi.Py_DecRef(ctypes.py_object(self.stream.codec_context))
+
+    def _join(self, timeout=None):
+        end = None if timeout is None else time.monotonic() + timeout
         while self.thread is not None and self.thread.is_alive():
+            if end is not None and time.monotonic() > end:
+                return
             self.thread.join(timeout=0.1)
 
     def __exit__(self, exc_type, exc, traceback):
@@ -394,15 +424,15 @@ class VideoWriter:
                 self._raise_error()
                 if self.stream is None:
                     raise ValueError("Cannot publish an empty video.")
-                for packet in self.stream.encode():
-                    self.container.mux(packet)
                 self.container.close()
                 self.container = None
                 self.temporary.replace(self.path)
         finally:
-            # On an error or a cancel: stop the thread after its current frame.
+            # On an error or a cancel: stop the thread after its current frame,
+            # or leave it waiting for the encoder (SVT-AV1: up to 28 s at 4K).
             self.stop.set()
-            self._join()
-            if self.container is not None:
-                self.container.close()
+            self._join(timeout=1)
+            with self.muxing:
+                if self.container is not None:
+                    self.container.close()
             self.temporary.unlink(missing_ok=True)

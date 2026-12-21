@@ -21,7 +21,7 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | Option | Default | |
 |---|---|---|
 | `--input` | `assets/demo/input.mp4` | A video, or a directory of images in name order (then `--fps` is required). |
-| `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `.mkv` only for `--video-codec ffv1`. |
+| `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `ffv1` only goes into `.mkv`, AV1 into `.mp4` or `.mkv`. |
 | `--height` | — | *Fork.* Output height, a multiple of 4. See [Output size](#output-size). |
 | `--overwrite` | off | Replace an existing output. |
 | `--fps` | the input's | Override the frame rate; required for image directories. |
@@ -98,9 +98,9 @@ shifted. Now:
 
 | Option | |
 |---|---|
-| `--video-codec` | `libx264` (default, as in the original), `libx265`, `hevc_nvenc`, `h264_nvenc`, `av1_nvenc` (RTX 40 series and newer), or lossless `ffv1` |
-| `--video-preset` | `ultrafast` … `placebo` for x264 / x265, `p1` … `p7` for NVENC; not for FFV1 |
-| `--video-quality` | CRF for x264 / x265, CQ for NVENC: 0–51 (`av1_nvenc` 0–63), lower is better; not for FFV1 |
+| `--video-codec` | `libx264` (default, as in the original), `libx265`, `libsvtav1` (AV1 on the CPU), `hevc_nvenc`, `h264_nvenc`, `av1_nvenc` (RTX 40 series and newer), or lossless `ffv1` |
+| `--video-preset` | `ultrafast` … `placebo` for x264 / x265, `p1` … `p7` for NVENC, `0` (slowest) … `13` for `libsvtav1`; not for FFV1 |
+| `--video-quality` | CRF for x264 / x265, CQ for NVENC: 0–51 (`av1_nvenc` 0–63), CRF for `libsvtav1`: a whole number 0–63; lower is better; not for FFV1 |
 | `--video-pix-fmt` | Output pixel format (see below) |
 
 Defaults per codec:
@@ -111,13 +111,20 @@ Defaults per codec:
 | `libx265` | `slow` | CRF 16 | `yuv420p10le` | `yuv420p`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
 | `hevc_nvenc` | `p7`, tune `uhq` | CQ 16 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
 | `h264_nvenc` | `p7`, tune `hq` | CQ 16 | `yuv420p` | `yuv444p` | mp4, mov, mkv |
-| `av1_nvenc` | `p7`, tune `uhq` | CQ 20 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
+| `av1_nvenc` | `p7`, tune `uhq` | CQ 20 | `yuv420p10le` | `yuv420p` | mp4, mkv |
+| `libsvtav1` | `2`, tune VQ | CRF 16 | `yuv420p10le` | `yuv420p` | mp4, mkv |
 | `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mkv |
 
 - NVENC encodes with VBR at constant quality, two-pass (`multipass fullres`),
   spatial and temporal AQ, 20 frames of lookahead and 4 B-frames;
   `hevc_nvenc` is capped at 80 Mbit/s. FFV1 is version 3, intra-only, with 24
   slices and CRCs.
+- `libsvtav1` runs with `tune=0:enable-variance-boost=1:lp=5`, like FlashVSR+.
+  It is the slowest codec at its default preset, and holds up to about 140
+  frames: the upscaling waits when it falls behind, and after the last progress
+  line it still encodes those frames ([measured](performance.md#svt-av1)). SVT-AV1
+  itself advises against presets 10–13 for normal use, and at 4K uses 9 for them.
+- FFmpeg does not write AV1 to `.mov`.
 - With a 10-bit pixel format the model's output goes to the encoder at 16 bits
   per channel instead of being rounded to 8 bits, which reduces banding.
 - 10-bit H.264 NVENC needs an RTX 50 series GPU and is not offered.
@@ -125,7 +132,7 @@ Defaults per codec:
 - Encoding (color conversion, encoding and muxing) runs on its own thread, so a
   CPU encoder works while the GPU processes the next frames. libx264 uses all
   CPU threads (the original used one).
-- A wrong combination (e.g. `ffv1` with `.mp4`, an NVENC preset for x264,
+- A wrong combination (e.g. `ffv1` with `.mp4`, AV1 with `.mov`, an NVENC preset for x264,
   `--video-quality` with FFV1) and an encoder that cannot open (e.g. no NVENC
   GPU) fail before the models load.
 
@@ -162,7 +169,8 @@ If nothing fits (output larger than about 3840×2160 on 16 GB, or other programs
 using the GPU), or the RAM is too small for the page-locked part, the run
 stops with a `MemoryError` before the models load. So it does on Windows when the
 virtual memory (RAM and page file, in which Windows counts GPU memory too) has too
-little left: about 21 GiB at 1080p and 31 GiB at 4K. Numbers given by hand are
+little left: about 21 GiB at 1080p and 31 GiB at 4K, and with `libsvtav1` at its
+default preset 3 GiB more at 1080p and 12 GiB more at 4K. Numbers given by hand are
 used as given, with a warning if they may not fit.
 
 ## Progress and cancellation

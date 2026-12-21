@@ -94,7 +94,7 @@ shifted. Now:
 
 ## Encoding
 
-*Fork.* The option names follow FlashVSR+.
+*Fork.* The options and the built-in tuning follow FlashVSR+.
 
 | Option | |
 |---|---|
@@ -102,6 +102,13 @@ shifted. Now:
 | `--video-preset` | `ultrafast` … `placebo` for x264 / x265, `p1` … `p7` for NVENC, `0` (slowest) … `13` for `libsvtav1`; not for FFV1 |
 | `--video-quality` | CRF for x264 / x265, CQ for NVENC: 0–51 (`av1_nvenc` 0–63), CRF for `libsvtav1`: a whole number 0–63; lower is better; not for FFV1 |
 | `--video-pix-fmt` | Output pixel format (see below) |
+| `--video-tune` | Encoder tune (see below); not for FFV1 |
+| `--video-threads` | Size of libx265's thread pool (1 or more), or threads of libx264 / FFV1 (`0`: automatic). Default: automatic. Not for NVENC and `libsvtav1` (use `--svtav1-params lp=N`, 1–6) |
+| `--x265-params`, `--x264-params`, `--svtav1-params` | Extra parameters for that encoder, `key=value:key=value` |
+| `--nvenc-options` | Extra FFmpeg options for the NVENC encoders, for example `--nvenc-options="-bf 3 -rc-lookahead 48"` (with `=`, since the value starts with a dash) |
+
+The extra parameters come after the built-in ones and override them. Those of an
+encoder other than the chosen one are ignored.
 
 Defaults per codec:
 
@@ -115,12 +122,28 @@ Defaults per codec:
 | `libsvtav1` | `2`, tune VQ | CRF 16 | `yuv420p10le` | `yuv420p` | mp4, mkv |
 | `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mkv |
 
+Tunes and built-in parameters:
+
+| Codec | Tunes (default first) | Built-in parameters |
+|---|---|---|
+| `libx264` | `none`, `film`, `animation`, `grain`, `stillimage`, `psnr`, `ssim`, `fastdecode`, `zerolatency` | `aq-mode=3:bframes=8` |
+| `libx265` | `none`, `grain`, `psnr`, `ssim`, `fastdecode`, `zerolatency`, `animation` | `aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:bframes=8` |
+| `hevc_nvenc`, `av1_nvenc` | `uhq`, `none`, `hq`, `ll`, `ull`, `lossless` | see below |
+| `h264_nvenc` | `hq`, `none`, `ll`, `ull`, `lossless` | see below |
+| `libsvtav1` | `vq`, `psnr`, `ssim`, `ms-ssim`, `vmaf` | `enable-variance-boost=1:lp=5` |
+
+- The built-in parameters apply after the tune. With `libx265` they override all
+  that `psnr`, `ssim` and `animation` set, so these give the same output as
+  `none`; `zerolatency` drops `bframes=8`, which it does not allow.
+- `lossless` ignores `--video-quality` and turns adaptive quantization off, which
+  NVENC does not allow with it. The RTX 40 series has no lossless AV1.
+- `lp` of `libsvtav1` also sets its memory: at 4K about 11 GiB at 5 and 20 GiB at
+  6 (or 0, automatic, with 32 threads). The memory check counts it.
 - NVENC encodes with VBR at constant quality, two-pass (`multipass fullres`),
   spatial and temporal AQ, 20 frames of lookahead and 4 B-frames;
   `hevc_nvenc` is capped at 80 Mbit/s. FFV1 is version 3, intra-only, with 24
   slices and CRCs.
-- `libsvtav1` runs with `tune=0:enable-variance-boost=1:lp=5`, like FlashVSR+.
-  It is the slowest codec at its default preset, and holds up to about 140
+- `libsvtav1` is the slowest codec at its default preset, and holds up to about 140
   frames: the upscaling waits when it falls behind, and after the last progress
   line it still encodes those frames ([measured](performance.md#svt-av1)). SVT-AV1
   itself advises against presets 10–13 for normal use, and at 4K uses 9 for them.
@@ -133,8 +156,9 @@ Defaults per codec:
   CPU encoder works while the GPU processes the next frames. libx264 uses all
   CPU threads (the original used one).
 - A wrong combination (e.g. `ffv1` with `.mp4`, AV1 with `.mov`, an NVENC preset for x264,
-  `--video-quality` with FFV1) and an encoder that cannot open (e.g. no NVENC
-  GPU) fail before the models load.
+  `--video-quality` with FFV1), an extra parameter the encoder does not know or
+  accept, and an encoder that cannot open (e.g. no NVENC GPU) fail before the
+  models load.
 
 A line such as `Encoder: hevc_nvenc, p7, uhq, cq 16, yuv420p10le, BT.709
 limited range` shows the settings used.

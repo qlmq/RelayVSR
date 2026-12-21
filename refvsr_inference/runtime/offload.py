@@ -250,7 +250,7 @@ class OffloadPlan:
 
 def plan_offload(
     *, height, width, blocks, block_bytes, other_bytes, kv_block_bytes, dtype_bytes,
-    free_bytes, reserve_bytes=0, streamed_blocks=None, streamed_kv=None,
+    free_bytes, reserve_bytes=0, streamed_blocks=None, streamed_kv=None, stride=8,
 ):
     """The least streaming that fits: as few KV caches as possible (their
     new frames are copied back out), and for that as few blocks' weights.
@@ -258,9 +258,10 @@ def plan_offload(
     ``other_bytes``: everything resident besides the blocks (rest of Wan,
     Flash); ``reserve_bytes``: memory something else will take (NVENC).
     ``streamed_blocks`` / ``streamed_kv`` fix a count instead of choosing it.
+    ``stride``: LR pixels per Wan token (32 / scale).
     Raises MemoryError when nothing allowed fits.
     """
-    tokens = wan_tokens_per_frame(height, width)
+    tokens = wan_tokens_per_frame(height, width, stride)
     working = int((WORKING_BASE + WORKING_PER_TOKEN * tokens) * dtype_bytes / 2)
     fragmentation = FRAGMENTATION_EXPANDABLE if expandable_segments() else FRAGMENTATION
     budget = int(free_bytes - MARGIN - fragmentation * working - reserve_bytes)

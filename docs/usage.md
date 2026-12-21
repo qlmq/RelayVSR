@@ -6,7 +6,7 @@
 python inference.py --input input.mp4 --output output_x4.mp4
 ```
 
-The output is exactly 4× the input in each direction and keeps the input's
+The output is exactly 4× the input in each direction (2× with `--model-scale 2`) and keeps the input's
 frame rate. Only video is written: audio, subtitles and chapters are not
 copied (mux them from the input afterwards if needed). The output is written to
 a temporary file `.refvsr-*.<extension>` next to it and renamed when complete,
@@ -29,12 +29,13 @@ Options marked *fork* were added in this fork; the rest are the original's.
 
 | Option | Default | |
 |---|---|---|
-| `--wan-checkpoint` | `weights/wan.safetensors` | |
-| `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. |
+| `--model-scale` | 4 | *Fork.* `4`: the original model. `2`: LightX2V's 2× model ([Model files](installation.md#model-files)). It chooses the default checkpoints below; the checkpoints themselves decide the scale, so with both given by hand it is not needed, and a contradiction is an error before the models load. Speed and GPU memory depend on the output size, not on the scale ([measurements](performance.md#2-model)). |
+| `--wan-checkpoint` | `weights/wan.safetensors` | `weights/wan_x2.safetensors` with `--model-scale 2`. |
+| `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. `weights/flash_x2.safetensors` with `--model-scale 2`. |
 | `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
 | `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
 | `--flash-attention` | `bf16` | `int8`: Flash's local attention with INT8 queries and keys and FP16 probabilities and values (CUDA). Windows about 12% faster at 1080p and 4K output; the output changes slightly (about 54 dB PSNR against `bf16`); the GPU keeps INT8/FP16 copies of each window's condition keys and values (about 64 MB at 1080p, 256 MB at 4K output). Up to about 1440p output, it also replays Flash's frames as a CUDA graph (faster, about 0.1 GB, same output; see [Speed and memory](performance.md#flash-frames-as-a-cuda-graph)). See [Speed and memory](performance.md#int8-local-attention). |
-| `--flash-attention-range` | `full` | Area of Flash's local attention around each token, in the two keyframes and in the video frames: `full` 48×48 and 24×24 tokens (as trained), `medium` 24×24 and 16×16, `narrow` 16×16 in both (one token is 4×4 input pixels). Works with `bf16` and `int8` attention. With all four `int8` options, windows are 10% / 11% faster at 1080p with libx264, 19% / 28% with hevc_nvenc, and 21% / 25% at 4K (`medium` / `narrow`). Detail drops by about 0.4% / 2% on average; `narrow` softens very fast motion. See [Speed and memory](performance.md#smaller-attention-range-in-flash). |
+| `--flash-attention-range` | `full` | Area of Flash's local attention around each token, in the two keyframes and in the video frames: `full` 48×48 and 24×24 tokens (as trained), `medium` 24×24 and 16×16, `narrow` 16×16 in both (one token is 16×16 output pixels: 4×4 input pixels at 4×, 8×8 at 2×). Works with `bf16` and `int8` attention. With all four `int8` options, windows are 10% / 11% faster at 1080p with libx264, 19% / 28% with hevc_nvenc, and 21% / 25% at 4K (`medium` / `narrow`). Detail drops by about 0.4% / 2% on average; `narrow` softens very fast motion. See [Speed and memory](performance.md#smaller-attention-range-in-flash). |
 | `--wan-linear` | `bf16` | `int8`: the linear layers in Wan's transformer blocks with INT8 weights (one scale per output channel) and INT8 activations (one scale per token) (CUDA). Windows about 15% faster at 1080p and 4K output (27–28% with `--flash-attention int8`); the output changes slightly (about 50 dB PSNR against `bf16`); Wan's block weights take 4.6 instead of 9.2 GiB, so more stays on the GPU and less page-locked CPU memory is needed. Loading takes about 0.5 s longer. See [Speed and memory](performance.md#int8-linear-layers-in-wan). |
 | `--flash-linear` | `bf16` | `int8`: the linear layers in Flash's transformer blocks with INT8 weights and activations, with the RMSNorms, SwiGLU and residual additions fused into the quantization and the products (CUDA). Windows about 10% faster at 1080p and 4K output (about 35% at 1080p and 42% at 4K with the other two `int8` options); the output changes slightly (about 52 dB PSNR against `bf16`). See [Speed and memory](performance.md#int8-linear-layers-in-flash). |
 | `--wan-attention` | `bf16` | `int8`: Wan's spatial self-attention with INT8 queries and keys and FP16 probabilities and values (CUDA, `--dtype` `bf16` or `fp16`). Windows about 5% faster on its own, 7–8% on top of the other three `int8` options (about 45% at 1080p, with the CUDA graph, and 47% at 4K for all four); the output changes slightly (about 54 dB PSNR against `bf16`). See [Speed and memory](performance.md#int8-spatial-attention-in-wan). |
@@ -103,7 +104,7 @@ limited range` shows the settings used.
 
 *Fork.* Wan's 30 transformer blocks hold 9.2 GiB of weights (4.6 GiB with
 `--wan-linear int8`), and their KV
-caches grow with the frame size (11.2 GiB at 960×540 input). Blocks can keep
+caches grow with the frame size (11.2 GiB at 4K output). Blocks can keep
 their weights, and their KV caches too, in page-locked CPU memory; they are
 copied to the GPU one block at a time, the next one while the current one
 runs. The computation is the same, so the output is bit-identical; only speed
@@ -124,7 +125,7 @@ Memory: Wan fully in GPU memory; estimated GPU use 12.9 of 13.8 GiB
 Memory: Wan weights of 30/30 blocks and KV caches of 5 in CPU memory (11.0 GiB pinned); estimated GPU use 13.1 of 13.3 GiB
 ```
 
-If nothing fits (input larger than about 960×540 on 16 GB, or other programs
+If nothing fits (output larger than about 3840×2160 on 16 GB, or other programs
 using the GPU), or the RAM is too small for the page-locked part, the run
 stops with a `MemoryError` before the models load. Numbers given by hand are
 used as given, with a warning if they may not fit.

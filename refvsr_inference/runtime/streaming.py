@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): the 2x model (Wan reads the native frame and
+# the padding grid follows the scale).
 """Bounded-lookahead collaboration with immediate, ordered frame delivery."""
 
 from __future__ import annotations
@@ -70,10 +72,17 @@ class CollaborativeFrameStream:
             raise ValueError("Collaborative window_size must be at least 2.")
         if flash_model.condition_mode != "endpoints":
             raise ValueError("Collaborative streaming requires endpoint conditions.")
+        if flash_model.upscale_factor != wan_model.config.upscale_factor:
+            raise ValueError("Wan and Flash must have the same upscale factor.")
         if flash_model.training or wan_model.training:
             raise ValueError("Streaming models must be in eval() mode.")
         self.wan = wan_model
         self.flash = flash_model
+        self.scale = flash_model.upscale_factor
+        # LR pixels per Wan token, the grid the input is padded to: a token is
+        # patch_size latents of 16 output pixels.
+        patch = wan_model.config.patch_size
+        self.stride = 16 * max(int(patch[1]), int(patch[2])) // self.scale
         self.pipeline = wan_pipeline
         self.prompt = prompt_embeds
         self.device = torch.device(device)
@@ -88,8 +97,7 @@ class CollaborativeFrameStream:
 
     @torch.no_grad()
     def prepare(self, height, width):
-        patch = self.wan.config.patch_size
-        stride = 16 * max(int(patch[1]), int(patch[2])) // 4
+        stride = self.stride
         geometry = (
             height + (-height) % stride,
             width + (-width) % stride,
@@ -111,8 +119,7 @@ class CollaborativeFrameStream:
             raise ValueError("A new stream must start at frame 0.")
         shape = tuple(first.rgb.shape)
         h, w = shape[-2:]
-        patch = self.wan.config.patch_size
-        stride = 16 * max(int(patch[1]), int(patch[2])) // 4
+        stride = self.stride
         ph, pw = h + (-h) % stride, w + (-w) % stride
         self.prepare(h, w)
         wan_state = self.pipeline.create_streaming_state(self.wan)
@@ -129,13 +136,18 @@ class CollaborativeFrameStream:
         def keyframe(packet):
             span = DeviceSpan(self.device)
             native = prepare_lr(packet.rgb, device=self.device, dtype=self.dtype, stride=stride)
-            upsampled = F.interpolate(native, scale_factor=4, mode="bilinear", align_corners=False)
+            if self.scale == 4:
+                lq_frame, latent_stride = (
+                    F.interpolate(native, scale_factor=4, mode="bilinear", align_corners=False), 16
+                )
+            else:  # the 2x model reads the native frame
+                lq_frame, latent_stride = native, 16 // self.scale
             pending_timings.append(("wan_input", span.finish()))
             span = DeviceSpan(self.device)
             latent = self.pipeline.sample_streaming_latent_step(
                 model=self.wan,
-                lq_frame=upsampled.unsqueeze(2),
-                spatial_scale_factor=16,
+                lq_frame=lq_frame.unsqueeze(2),
+                spatial_scale_factor=latent_stride,
                 prompt_embeds=self.prompt,
                 streaming_state=wan_state,
                 generator=generator,
@@ -206,7 +218,7 @@ class CollaborativeFrameStream:
                     pending_timings.clear()
                     yield OutputFrame(
                         packet.index,
-                        prediction[..., : h * 4, : w * 4],
+                        prediction[..., : h * self.scale, : w * self.scale],
                         packet.source_time,
                         packet.arrival_time,
                         start.index,

@@ -60,8 +60,23 @@ uvx hf download kopper/RelayVSR flash.safetensors wan.safetensors --local-dir we
 
 `inference.py` looks for `weights/wan.safetensors` and
 `weights/flash.safetensors` next to itself; `--wan-checkpoint` and
-`--flash-checkpoint` override them. Checkpoints in the `relayvsr-flash-x2-v1`
-format (`*_x2.safetensors`) are not supported.
+`--flash-checkpoint` override them.
+
+For `--model-scale 2`, also download the
+[2× checkpoints](https://huggingface.co/lightx2v/RelayVSR_X2) (about 10 GB;
+trained by LightX2V, not by the RelayVSR authors), which are used as
+`weights/wan_x2.safetensors` and `weights/flash_x2.safetensors`:
+
+```bash
+uvx hf download lightx2v/RelayVSR_X2 flash_x2.safetensors wan_x2.safetensors --local-dir weights
+```
+
+The two checkpoints of a scale go together; mixing them is an error. Of
+[ComfyUI's versions](https://huggingface.co/Comfy-Org/RelayVSR), the
+`relayvsr_flash_vae_*_fp32` files are the same files as `flash.safetensors` and
+`flash_x2.safetensors`, but the `relayvsr_*_int8_convrot` ones are in ComfyUI's
+own INT8 format and are not supported (`--wan-linear int8` quantizes the
+original checkpoints while loading).
 
 ## Check the installation
 

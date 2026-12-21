@@ -4,7 +4,7 @@
 
 <p>An unofficial fork of
 <a href="https://github.com/kopperx/RelayVSR">RelayVSR</a>
-for 4× video super-resolution up to 4K output on a consumer GPU, on Windows and Linux.</p>
+for 4× and 2× video super-resolution up to 4K output on a consumer GPU, on Windows and Linux.</p>
 
 <p>
   <a href="docs/installation.md">Installation</a> ·
@@ -35,6 +35,9 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
 - **Faster, same output:** input decoded ahead, output copied off the GPU
   asynchronously, and leaner attention and RoPE kernels: about 19% faster at
   1080p and 18% at 4K, with bit-identical output.
+- **2× as well as 4×:** `--model-scale 2` runs the 2× model that LightX2V trained from
+  RelayVSR ([RelayVSR_X2](https://huggingface.co/lightx2v/RelayVSR_X2)), for
+  example 1920×1080 → 3840×2160. Every option works with both.
 - **Optional INT8:** `--flash-attention int8`, `--wan-attention int8`,
   `--flash-linear int8` and `--wan-linear int8` run the attention and the
   linear layers of both models on INT8 tensor cores: windows about 45% faster
@@ -85,7 +88,9 @@ See [Installation](docs/installation.md) for details.
    python inference.py --input input.mp4 --output output_x4.mp4
    ```
 
-   For 4K output, give a 960×540 input; nothing else is needed. For HEVC
+   For 4K output, give a 960×540 input; nothing else is needed. To upscale 2×
+   (4K from 1920×1080), download the
+   [2× checkpoints](docs/installation.md#model-files) and add `--model-scale 2`. For HEVC
    10-bit with the GPU's encoder, add `--video-codec hevc_nvenc`.
 
 ## Documentation
@@ -111,4 +116,5 @@ If you use RelayVSR in research, please cite the original paper (see
 [Citation](docs/README_ORIGINAL.md#citation)). Acknowledgments of the original:
 [Diffusers](https://github.com/huggingface/diffusers),
 [Wan](https://github.com/Wan-Video/Wan2.2) and
-[FlashVSR](https://github.com/OpenImagingLab/FlashVSR).
+[FlashVSR](https://github.com/OpenImagingLab/FlashVSR). The 2× model is by
+[LightX2V](https://github.com/ModelTC/LightX2V) (Apache License 2.0).

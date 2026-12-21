@@ -4,7 +4,8 @@
 # (same values). 2026-12-21: optional INT8 local attention (use_int8_attention) and
 # INT8 linear layers in the blocks (use_int8_linear); with INT8 attention, the
 # frames of a window can be replayed as a CUDA graph (use_frame_graph). Optional
-# smaller attention windows (use_attention_windows).
+# smaller attention windows (use_attention_windows). The 2x model
+# (upscale_factor=2), with 8 instead of 4 LR pixels per token.
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ class _VariantSpec:
 
 
 class _LRFrameEncoder(nn.Module):
-    """Encode an LR frame into normalized tokens at 1/4 resolution."""
+    """Encode an LR frame into normalized tokens at 1/4 (or 1/8) resolution."""
 
     def __init__(
         self,
@@ -76,6 +77,7 @@ class _LRFrameEncoder(nn.Module):
         dim: int,
         channels: tuple[int, int, int],
         norm_eps: float,
+        downsample_factor: int = 4,
     ) -> None:
         super().__init__()
         if len(channels) != 3 or any(channel <= 0 for channel in channels):
@@ -85,7 +87,7 @@ class _LRFrameEncoder(nn.Module):
 
         layers: list[nn.Module] = []
         in_channels = 3
-        for out_channels, stride in zip(channels, (2, 2, 1), strict=True):
+        for out_channels, stride in zip(channels, (2, 2, downsample_factor // 4), strict=True):
             layers.extend(
                 [
                     nn.Conv2d(
@@ -963,7 +965,10 @@ class FlashVSRConditionNet(nn.Module):
         self.window_size = window_size
         self.gradient_checkpointing = gradient_checkpointing
         self.upscale_factor = upscale_factor
-        self.encoder_downsample_factor = 4
+        if upscale_factor not in (2, 4):
+            raise ValueError(f"upscale_factor must be 2 or 4, got {upscale_factor}.")
+        # One token is one Wan latent: 16x16 output pixels.
+        self.encoder_downsample_factor = 16 // upscale_factor
         self.pixel_shuffle_factor = self.encoder_downsample_factor * upscale_factor
 
         rope = _RotaryEmbedding3D(theta=rope_theta)
@@ -978,6 +983,7 @@ class FlashVSRConditionNet(nn.Module):
             dim=dim,
             channels=encoder_channels,
             norm_eps=norm_eps,
+            downsample_factor=self.encoder_downsample_factor,
         )
         self.condition_encoder = _ConditionEncoder(
             latent_channels=condition_channels,
@@ -1148,7 +1154,8 @@ class FlashVSRConditionNet(nn.Module):
         """Create a fresh LR history using two independently prepared endpoints."""
         if self.training or self.condition_mode != "endpoints":
             raise RuntimeError("begin_stream requires eval() and endpoint mode.")
-        expected = ((input_height + 3) // 4, (input_width + 3) // 4)
+        factor = self.encoder_downsample_factor
+        expected = (-(-input_height // factor), -(-input_width // factor))
         if total_frames < 2 or start.owner != id(self) or end.owner != id(self):
             raise ValueError("Invalid frame count or prepared condition owner.")
         if (start.height, start.width) != expected or (
@@ -1187,7 +1194,8 @@ class FlashVSRConditionNet(nn.Module):
             raise ValueError("RoPE preparation requires eval() and at least 2 frames.")
         parameter = next(self.parameters())
         self.backbone._inference_rope_plans = {}
-        h, w = (height + 3) // 4, (width + 3) // 4
+        factor = self.encoder_downsample_factor
+        h, w = -(-height // factor), -(-width // factor)
         for index in range(min(total_frames, self.window_size)):
             self.backbone._build_video_rope(
                 frame_index=index,
@@ -1259,7 +1267,8 @@ class FlashVSRConditionNet(nn.Module):
         )
 
         # Preserve the caller's size in stream state; pad only the model input.
-        pad_h, pad_w = (-height) % 4, (-width) % 4
+        factor = self.encoder_downsample_factor
+        pad_h, pad_w = (-height) % factor, (-width) % factor
         if pad_h or pad_w:
             lr_frame = F.pad(lr_frame, (0, pad_w, 0, pad_h), mode="replicate")
         token_height = (height + pad_h) // self.encoder_downsample_factor

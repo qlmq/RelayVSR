@@ -10,7 +10,7 @@
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
 # 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8,
 # --wan-attention int8 and --flash-attention-range; Flash's frames replayed as a CUDA
-# graph with INT8 attention.
+# graph with INT8 attention; the 2x model (--model-scale 2).
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -33,7 +33,7 @@ os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 import psutil  # noqa: E402
 import torch  # noqa: E402
 
-from refvsr_inference.checkpoints import load_checkpoints, wan_memory_profile  # noqa: E402
+from refvsr_inference.checkpoints import checkpoint_scale, load_checkpoints, wan_memory_profile  # noqa: E402
 from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
 from refvsr_inference.media import FrameCount, VideoWriter, input_fps, input_size, iter_frames  # noqa: E402
@@ -45,7 +45,7 @@ from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFr
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="RelayVSR 4x video super-resolution")
+    parser = argparse.ArgumentParser(description="RelayVSR 4x / 2x video super-resolution")
     project_root = Path(__file__).resolve().parent
     parser.add_argument(
         "--input", type=Path, default=project_root / "assets" / "demo" / "input.mp4",
@@ -57,12 +57,19 @@ def parse_args():
     )
     weights = project_root / "weights"
     parser.add_argument(
-        "--wan-checkpoint", type=Path, default=weights / "wan.safetensors",
-        help="Wan checkpoint (default: weights/wan.safetensors)",
+        "--model-scale", type=int, choices=[4, 2],
+        help="Which model: 4x (default, the original one) or 2x (LightX2V's). It "
+        "chooses the default checkpoints; checkpoints given by hand decide it themselves",
     )
     parser.add_argument(
-        "--flash-checkpoint", type=Path, default=weights / "flash.safetensors",
-        help="Flash checkpoint (default: weights/flash.safetensors, S step-60000 EMA)",
+        "--wan-checkpoint", type=Path,
+        help="Wan checkpoint (default: weights/wan.safetensors, with --model-scale 2 "
+        "weights/wan_x2.safetensors)",
+    )
+    parser.add_argument(
+        "--flash-checkpoint", type=Path,
+        help="Flash checkpoint (default: weights/flash.safetensors, S step-60000 EMA; with "
+        "--model-scale 2 weights/flash_x2.safetensors)",
     )
     parser.add_argument("--window-size", type=int, default=16, help="Reference interval + 1")
     parser.add_argument("--fps", help="Override FPS; required for frame directories")
@@ -121,7 +128,11 @@ def parse_args():
         f"like Ctrl+C (exit status {CANCELED_EXIT_CODE}) when a 'cancel' line arrives on stdin",
     )
     add_video_encoder_args(parser)
-    return parser.parse_args()
+    args = parser.parse_args()
+    suffix = "_x2" if args.model_scale == 2 else ""
+    args.wan_checkpoint = args.wan_checkpoint or weights / f"wan{suffix}.safetensors"
+    args.flash_checkpoint = args.flash_checkpoint or weights / f"flash{suffix}.safetensors"
+    return args
 
 
 PROGRESS_PREFIX = "@@progress "
@@ -182,7 +193,7 @@ def offload_count(value):
     return count
 
 
-def plan_wan_offload(args, device, dtype, encoder):
+def plan_wan_offload(args, scale, device, dtype, encoder):
     """(Wan blocks streamed from CPU memory, of those with their KV cache),
     chosen from the input size and the free GPU memory unless given."""
     given_blocks, given_kv = (
@@ -196,15 +207,17 @@ def plan_wan_offload(args, device, dtype, encoder):
         args.wan_checkpoint, args.flash_checkpoint, dtype, wan_linear=args.wan_linear
     )
     height, width = input_size(args.input)
+    stride = 32 // scale  # LR pixels per Wan token
     if given_blocks is not None:
         given_blocks = min(given_blocks, profile["blocks"])
     if given_kv is not None:
         given_kv = min(given_kv, given_blocks if given_blocks is not None else profile["blocks"])
     free, _ = torch.cuda.mem_get_info(device)
-    reserve = nvenc_bytes(4 * height, 4 * width) if encoder.spec.family == "nvenc" else 0
+    reserve = nvenc_bytes(scale * height, scale * width) if encoder.spec.family == "nvenc" else 0
     other = profile["other_bytes"]
     if args.flash_attention == "int8":
-        flash_tokens = -(-height // 4) * -(-width // 4)
+        latent = 16 // scale  # LR pixels per Flash token
+        flash_tokens = -(-height // latent) * -(-width // latent)
         other += FlashVSRConditionNet.int8_attention_bytes(profile["flash_variant"], flash_tokens)
         other += FrameGraph.memory_bytes(flash_tokens)
     if args.flash_linear == "int8":
@@ -212,9 +225,10 @@ def plan_wan_offload(args, device, dtype, encoder):
     plan = plan_offload(
         height=height, width=width, blocks=profile["blocks"],
         block_bytes=profile["block_bytes"], other_bytes=other,
-        kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width),
+        kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width, stride),
         dtype_bytes=torch.empty((), dtype=dtype).element_size(), free_bytes=free,
         reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
+        stride=stride,
     )
     print_line(f"Memory: {plan.describe()}")
     if plan.pinned:
@@ -246,6 +260,9 @@ def main(args):
     for checkpoint in (args.wan_checkpoint, args.flash_checkpoint):
         if checkpoint.suffix != ".safetensors" or not checkpoint.is_file():
             raise FileNotFoundError(f"RelayVSR checkpoint not found: {checkpoint}")
+    scale = checkpoint_scale(args.wan_checkpoint, args.flash_checkpoint)
+    if args.model_scale not in (None, scale):
+        raise ValueError(f"--model-scale {args.model_scale} was given, but the checkpoints are {scale}x.")
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
     encoder.preflight(fps)
@@ -280,7 +297,7 @@ def main(args):
     if args.wan_attention == "int8" and args.dtype == "fp32":
         raise ValueError("--wan-attention int8 needs --dtype bf16 or fp16.")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    streamed_blocks, streamed_kv = plan_wan_offload(args, device, dtype, encoder)
+    streamed_blocks, streamed_kv = plan_wan_offload(args, scale, device, dtype, encoder)
     wan, flash = load_checkpoints(
         args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,

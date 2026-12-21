@@ -2,7 +2,8 @@
 # pinned CPU memory and be streamed to the GPU (runtime.offload.BlockStreamer), and
 # wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
 # (2026-12-21: also the Flash variant). 2026-12-21: optional INT8 linear layers in
-# Wan's blocks (wan_linear="int8"), and Flash's size.
+# Wan's blocks (wan_linear="int8"), and Flash's size. The 2x checkpoints
+# (relayvsr-*-x2-v1), and checkpoint_scale().
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -15,6 +16,38 @@ from safetensors.torch import load_file
 from .models.flash.model import FlashVSRConditionNet
 from .models.wan.transformer import WanTransformer3DModel
 from .runtime.offload import BlockStreamer
+
+
+# "format" metadata -> scale, of the original 4x checkpoints (kopper/RelayVSR)
+# and LightX2V's 2x ones (lightx2v/RelayVSR_X2).
+WAN_FORMATS = {"refvsr-wan-v1": 4, "relayvsr-wan-x2-v1": 2}
+FLASH_FORMATS = {"refvsr-flash-v1": 4, "relayvsr-flash-x2-v1": 2}
+
+
+def _read_config(handle, formats, name):
+    """(scale, architecture config) from a checkpoint's metadata."""
+    metadata = handle.metadata() or {}
+    scale = formats.get(metadata.get("format"))
+    if scale is None:
+        raise ValueError(f"Expected a RelayVSR {name} safetensors checkpoint.")
+    config = json.loads(metadata["config"])
+    if config.setdefault("upscale_factor", scale) != scale:
+        raise ValueError(f"The {name} checkpoint's format and upscale_factor disagree.")
+    return scale, config
+
+
+def checkpoint_scale(wan_path, flash_path):
+    """The upscaling factor (4 or 2) of a pair of checkpoints, which must agree."""
+    with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
+        wan_scale, _ = _read_config(handle, WAN_FORMATS, "Wan")
+    with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
+        flash_scale, _ = _read_config(handle, FLASH_FORMATS, "Flash")
+    if wan_scale != flash_scale:
+        raise ValueError(
+            f"The checkpoints do not go together: {wan_path} is {wan_scale}x, "
+            f"{flash_path} is {flash_scale}x."
+        )
+    return wan_scale
 
 
 @torch.no_grad()
@@ -36,11 +69,9 @@ def load_checkpoints(
         raise ValueError(f"Unknown Wan linear layer type: {wan_linear}")
     if wan_linear == "int8" and torch.device(device).type != "cuda":
         raise ValueError("INT8 Wan linear layers need a CUDA device.")
+    checkpoint_scale(wan_path, flash_path)  # a matching pair
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
-        metadata = handle.metadata() or {}
-        if metadata.get("format") != "refvsr-wan-v1":
-            raise ValueError("Expected a RelayVSR Wan safetensors checkpoint.")
-        wan_config = json.loads(metadata["config"])
+        _, wan_config = _read_config(handle, WAN_FORMATS, "Wan")
         prompt_shape = handle.get_slice("prompt_embeds").get_shape()
         if (
             len(prompt_shape) != 3
@@ -50,17 +81,12 @@ def load_checkpoints(
         ):
             raise ValueError("Checkpoint prompt shape does not match the Wan model.")
     with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
-        metadata = handle.metadata() or {}
-        if metadata.get("format") != "refvsr-flash-v1":
-            raise ValueError("Expected a RelayVSR Flash safetensors checkpoint.")
-        flash_config = json.loads(metadata["config"])
+        _, flash_config = _read_config(handle, FLASH_FORMATS, "Flash")
     if (
         flash_config.get("condition_mode") != "endpoints"
         or flash_config.get("temporal_rope_policy") != "current_relative"
     ):
         raise ValueError("Flash checkpoint must use endpoints and current_relative RoPE.")
-    if flash_config.get("upscale_factor", 4) != 4:
-        raise ValueError("The collaborative model requires 4x upscaling.")
     variant = flash_config.pop("variant", "S")
     with init_empty_weights():
         wan = WanTransformer3DModel.from_config(wan_config)

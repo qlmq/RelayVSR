@@ -4,7 +4,8 @@
 # and is broadcast, instead of being expanded to every token (same values, less memory).
 # 2026-12-21: fused rotary embedding, modulation and gated residual kernels for CUDA
 # inference (same values), and with INT8 linear layers fused LayerNorms; optional INT8
-# spatial attention (use_int8_attention).
+# spatial attention (use_int8_attention). The 2x model (upscale_factor=2), whose
+# lq_proj reads the native LR frame.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -897,8 +898,11 @@ class WanTransformer3DModel(
         spatial_attention_mode: str | None = None,
         temporal_context_frames: int | None = None,
         temporal_rope: dict | None = None,
+        upscale_factor: int = 4,
     ) -> None:
         super().__init__()
+        if upscale_factor not in (2, 4):
+            raise ValueError("upscale_factor must be 2 or 4.")
         if temporal_context_frames is not None:
             if temporal_context_frames <= 0:
                 raise ValueError("temporal_context_frames must be positive.")
@@ -1178,6 +1182,9 @@ class WanTransformer3DModel(
             out_dim=self.config.num_attention_heads * self.config.attention_head_dim,
             hidden_dim1=self.config.lq_proj_hidden_dim1,
             hidden_dim2=self.config.lq_proj_hidden_dim2,
+            # 4x: the frame upsampled 4x (32 of its pixels per token); 2x: the
+            # frame itself (16 pixels). Both are 32 output pixels.
+            patch_size=32 if self.config.upscale_factor == 4 else 16,
         )
 
     def create_streaming_state(

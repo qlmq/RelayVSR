@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): input patch size as a parameter, for the
+# 2x model (patch_size=16 on the native frame instead of 32 on the upsampled one).
 import torch
 import torch.nn as nn
 from einops import rearrange
@@ -63,10 +65,11 @@ class LQ4xProj(nn.Module):
         out_dim: int = 3072,
         hidden_dim1: int = 2048,
         hidden_dim2: int = 3072,
+        patch_size: int = 32,
     ):
         super().__init__()
 
-        self.patch_size = 32
+        self.patch_size = patch_size
 
         self.pixel_unshuffle = PixelUnshuffle2d(
             self.patch_size // 2,

@@ -21,6 +21,32 @@ The plans are the ones `auto` chose, except where noted. The first window
 takes longer: it has 16 frames, includes warm-up, and on the first run Triton
 also compiles its kernels.
 
+## 2× model
+
+With `--model-scale 2` a Wan token still covers 32×32 output pixels and a Flash token
+16×16, so both models do the same work as at 4× for the same output size:
+
+| Input → output | Options | Per frame | GPU peak |
+|---|---|---|---|
+| 960×540 → 1920×1080 | default | 0.066 s | 14.3 GB |
+| 480×270 → 1920×1080 (4×) | default | 0.066 s | 14.3 GB |
+| 960×540 → 1920×1080 | all four `int8`, `--window-size 24`, `medium` range | 0.036 s | 9.9 GB |
+| 1920×1080 → 3840×2160 | default | 0.27 s | 14.8 GB |
+| 1920×1080 → 3840×2160 | default, hevc_nvenc | 0.27 s | 14.6 GB |
+| 1920×1080 → 3840×2160 | all four `int8`, `--window-size 24`, `medium` range | 0.121 s | 14.7 GB |
+
+(80 frames, libx264 unless noted, window medians without the first and the last
+window; the 1080p `default` rows ran twice, alternating. Peaks in GiB.)
+
+What differs from 4×: Wan reads the LR frame itself in 8×8 pixel patches
+instead of a 4× bilinear upsampling of it in 16×16 patches, Flash's third
+convolution has stride 2, and the input is padded to a multiple of 16 instead
+of 8. The layout was taken from the checkpoints and agrees with
+[LightX2V's implementation](https://github.com/ModelTC/LightX2V/tree/main/lightx2v/models/networks/relayvsr).
+Against LightX2V's published sample output (61 frames, same RGB input) the PSNR is
+32.4 dB, what two different seeds (34.4 dB) and the sample's x265 compression
+(35.3 dB) account for.
+
 ## How block streaming works
 
 RelayVSR runs Wan only on reference frames, once per `--window-size − 1`

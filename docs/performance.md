@@ -254,6 +254,36 @@ ground truth test, PSNR fell by 0.009 dB and the temporal error rose by 0.015
 (all three: 0.011 dB and 0.022, of 7.51); the amount of detail rose by 0.3%
 (all three: 0.4%).
 
+## INT8 spatial attention in Wan
+
+`--wan-attention int8` computes Wan's windowed self-attention (22 × 40 tokens
+in 4 reference frames) like Flash's INT8 attention: INT8 queries and keys with
+one scale per token, FP16 probabilities and values.
+
+- The rotary embedding and the quantization are one kernel, which also writes
+  the tokens of a head next to each other.
+- The KV cache keeps the values in FP16, so they are converted once per
+  reference frame. Its size is the same.
+- Subtracting the mean key, as for Flash, did not reduce the error here.
+- The attention kernel is 2.15× as fast as the BF16 one at 1080p and 4K.
+
+Interleaved runs (80 frames, window medians, 3 rounds at 1080p and 2 at 4K,
+libx264):
+
+| Output | Default | `--wan-attention int8` | the other three `int8` | all four |
+|---|---|---|---|---|
+| 1920×1080 | 0.927 s | 0.876 s (−6%) | 0.619 s (−33%) | 0.575 s (−38%) |
+| 3840×2160 | 3.65 s | 3.45–3.57 s (−2 to −5%) | 2.12 s (−42%) | 1.95 s (−47%) |
+
+Against the `bf16` output the difference is 54.4 dB PSNR (49.6 dB for the
+worst frame) and SSIM 0.9992; with all four `int8` options 48.2 dB (40.8 dB)
+and SSIM 0.9974. On the ground truth test it changed nothing on its own; all
+four lower PSNR by 0.011 dB and raise the temporal error by 0.017 (of 7.51).
+
+The kernels are compiled per frame size on first use and cached. With an empty
+cache, the first window took 29 s with all four options (13 s with none), and
+the next two about 2 s, at 1080p.
+
 ## Other changes that affect speed or memory
 
 | Change | Effect |

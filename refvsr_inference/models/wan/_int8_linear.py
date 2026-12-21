@@ -1,6 +1,6 @@
 # Added in this fork (2026-12-21; Flash's layers and fused RMSNorm, SwiGLU and
-# residual, Wan's fused LayerNorm and modulation 2026-12-21). Licensed under the Apache License, Version 2.0, like the
-# rest of RelayVSR (see LICENSE).
+# residual, Wan's fused LayerNorm and modulation 2026-12-21). Licensed under the
+# Apache License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 """INT8 linear layers (``--wan-linear int8``, ``--flash-linear int8``).
 
 Weights are quantized once per output channel and activations per token

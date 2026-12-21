@@ -8,7 +8,8 @@
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
-# 2026-12-21: --flash-attention int8, --wan-linear int8 and --flash-linear int8.
+# 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8 and
+# --wan-attention int8.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -98,6 +99,11 @@ def parse_args():
         help="Linear layers in Flash's transformer blocks: bf16 (default, the original output) "
         "or int8 (INT8 weights and activations on CUDA, with RMSNorm, SwiGLU and residuals "
         "fused: faster frames, the output changes slightly)",
+    )
+    parser.add_argument(
+        "--wan-attention", choices=["bf16", "int8"], default="bf16",
+        help="Wan's spatial self-attention: bf16 (default, the original output) or int8 "
+        "(INT8 Q/K and FP16 P/V on CUDA: faster keyframes, the output changes slightly)",
     )
     parser.add_argument(
         "--progress-json", action="store_true",
@@ -257,8 +263,10 @@ def main(args):
         total_frames=total, total_exact=exact,
     )
     device = torch.device(args.device)
-    if device.type != "cuda" and "int8" in (args.wan_linear, args.flash_linear):
-        raise ValueError("--wan-linear int8 and --flash-linear int8 need a CUDA device.")
+    if device.type != "cuda" and "int8" in (args.wan_linear, args.flash_linear, args.wan_attention):
+        raise ValueError("The --wan-* int8 and --flash-linear int8 options need a CUDA device.")
+    if args.wan_attention == "int8" and args.dtype == "fp32":
+        raise ValueError("--wan-attention int8 needs --dtype bf16 or fp16.")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     streamed_blocks, streamed_kv = plan_wan_offload(args, device, dtype, encoder)
     wan, flash = load_checkpoints(
@@ -270,6 +278,8 @@ def main(args):
         flash.use_int8_attention()
     if args.flash_linear == "int8":
         flash.use_int8_linear()
+    if args.wan_attention == "int8":
+        wan.use_int8_attention()
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
         sampling={

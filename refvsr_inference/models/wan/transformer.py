@@ -3,7 +3,8 @@
 # Modified in this fork (2026-12-20): streaming conditioning keeps a token axis of 1
 # and is broadcast, instead of being expanded to every token (same values, less memory).
 # 2026-12-21: fused rotary embedding, modulation and gated residual kernels for CUDA
-# inference (same values), and with INT8 linear layers fused LayerNorms.
+# inference (same values), and with INT8 linear layers fused LayerNorms; optional INT8
+# spatial attention (use_int8_attention).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -218,6 +219,12 @@ class WanAttnProcessor:
                 raise ValueError("Streaming cache requires unmasked self-attention.")
             if not isinstance(rotary_emb, WanStreamingRotaryEmbedding):
                 raise ValueError("Streaming cache requires separate Q/K rotary positions.")
+            if attn.int8_attention and isinstance(block_mask, SpatialAttentionSpec):
+                hidden_states = _int8_spatial_attention(
+                    query, key, value, self_attn_cache, rotary_emb, block_mask
+                )
+                hidden_states = hidden_states.flatten(2, 3)
+                return attn.to_out[1](attn.to_out[0](hidden_states))
             key, value = self_attn_cache.update(key, value, rotary_emb.frame_index)
             query = _apply_wan_rotary(query, rotary_emb.query)
             key = _apply_wan_rotary(key, rotary_emb.key)
@@ -250,6 +257,24 @@ class WanAttnProcessor:
         hidden_states = attn.to_out[0](hidden_states)
         hidden_states = attn.to_out[1](hidden_states)
         return hidden_states
+
+
+def _int8_spatial_attention(query, key, value, cache, rotary_emb, spec):
+    """Streaming spatial attention with INT8 Q/K and FP16 P/V: the cache keeps
+    V in FP16; Q and the cached K are rotated and quantized in one kernel."""
+    from ._rope_triton import rotate_quantize, supported
+    from .spatial_attention import spatial_attention_int8
+
+    key, value = cache.update(key, value.to(torch.float16), rotary_emb.frame_index)
+    if not (supported(query, *rotary_emb.query) and supported(key, *rotary_emb.key)):
+        raise ValueError("INT8 Wan attention requires CUDA inference in BF16 or FP16.")
+    return spatial_attention_int8(
+        *rotate_quantize(query, *rotary_emb.query),
+        *rotate_quantize(key, *rotary_emb.key),
+        value,
+        spec,
+        query.dtype,
+    )
 
 
 def _run_flex_attention(
@@ -362,6 +387,7 @@ def _validate_attention_config(
 class WanAttention(torch.nn.Module, AttentionModuleMixin):
     _default_processor_cls = WanAttnProcessor
     _available_processors = [WanAttnProcessor]
+    int8_attention = False  # set by WanTransformer3DModel.use_int8_attention
 
     def __init__(
         self,
@@ -1136,6 +1162,13 @@ class WanTransformer3DModel(
             _compile=False,
             device=device,
         )
+
+    def use_int8_attention(self, enabled: bool = True) -> None:
+        """Streaming inference on CUDA: INT8 Q/K and FP16 P/V in the spatial
+        self-attention (about 2x faster attention; changes the output slightly).
+        Set it before a stream starts: its KV cache then holds V in FP16."""
+        for block in self.blocks:
+            block.attn1.int8_attention = enabled
 
     def build_lq_proj(self):
         from .lq_proj import LQ4xProj

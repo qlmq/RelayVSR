@@ -80,6 +80,8 @@ Flash at 1080p, and 1.6–1.8 s in Wan and 15 × 148 ms in Flash at 4K. In
 Flash, 60% of the time is the local attention kernel and
 most of the rest matrix multiplications; those are left as they are, because a
 different algorithm or block shape would change the rounding of the sums.
+(Measured before Wan's RoPE was fused, which takes about 0.04 s off Wan's part
+at 1080p and 0.2 s at 4K.)
 
 ## Speed-ups with bit-identical output
 
@@ -92,7 +94,19 @@ medians over 3 rounds:
 | Before these changes | 1.227 s | 4.828 s |
 | + input decoded ahead, output copied asynchronously, attention border skip | 1.090 s (−11%) | 4.470 s (−7%) |
 | + condition keys rotated once, KV planes not concatenated | 1.073 s | 4.304 s |
-| + fused RoPE kernel | 1.043 s (−15% in all) | 4.166 s (−14% in all) |
+| + fused RoPE kernel (Flash) | 1.043 s (−15% in all) | 4.166 s (−14% in all) |
+
+A later change, measured in its own interleaved runs (so its times do not
+continue the table above; 3 rounds at 1080p, 2 at 4K):
+
+| Version | 1080p window | 4K window |
+|---|---|---|
+| Before | 0.975 s | 3.88 s |
+| + fused RoPE kernel (Wan) | 0.932 s (−4%) | 3.68 s (−5%) |
+| Before, all three `int8` options | 0.635 s | 2.44 s |
+| + fused RoPE kernel (Wan), all three `int8` options | 0.591 s (−7%) | 2.24 s (−8%) |
+
+Together that is about −19% at 1080p and −18% at 4K.
 
 - **Input decoded ahead:** a thread decodes up to 8 frames ahead into
   page-locked memory, so the GPU does not wait for the next frame (about 7 ms
@@ -111,9 +125,13 @@ medians over 3 rounds:
   they are rotated once (in place, in the stream's own cache) instead of every
   frame, and the attention kernel reads the condition and video KV planes from
   two tensors instead of a 4-plane copy made in every layer of every frame.
-- **Fused RoPE kernel:** one Triton kernel instead of about 8 PyTorch kernels,
-  rounding each product and sum exactly as the eager code does, and writing a
-  contiguous result (4.6–6× faster than eager RoPE plus the copy).
+- **Fused RoPE kernel (Flash):** one Triton kernel instead of about 8 PyTorch
+  kernels, rounding each product and sum exactly as the eager code does, and
+  writing a contiguous result (4.6–6× faster than eager RoPE plus the copy).
+- **Fused RoPE kernel (Wan):** the same for Wan's self-attention, which rotates
+  the queries and the keys of all cached frames in every block. Its tables are
+  FP32, so products and sums stay FP32 and only the result is rounded; the
+  tables are read once for all 24 heads (7–8× faster for the keys of 4 frames).
 - Changing the attention kernel's `num_warps` / `num_stages` also gives
   identical output, but the current setting (4 / 2) was already the fastest.
 
@@ -212,7 +230,9 @@ detail rose by 0.1%.
 The per-window condition encoding keeps BF16 projections for the condition
 keys and values. The INT8 weights take about 30 MB.
 
-Interleaved runs (80 frames, window medians over 3 rounds, libx264):
+Interleaved runs (80 frames, window medians over 3 rounds, libx264), before
+Wan's RoPE was fused; with it, the default takes 0.932 s and 3.68 s and all
+three `int8` options 0.591 s (−37%) and 2.24 s (−39%):
 
 | Output | Default | `--flash-linear int8` | `--flash-attention int8 --wan-linear int8` | all three `int8` |
 |---|---|---|---|---|

@@ -2,6 +2,7 @@
 # Modified for RelayVSR: streaming inference, sparse conditioning, and spatial attention.
 # Modified in this fork (2026-12-20): streaming conditioning keeps a token axis of 1
 # and is broadcast, instead of being expanded to every token (same values, less memory).
+# 2026-12-21: fused rotary embedding kernel for CUDA inference (same values).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -136,6 +137,11 @@ class WanStreamingState:
 
 def _apply_wan_rotary(hidden_states, rotary_emb):
     freqs_cos, freqs_sin = rotary_emb
+    if hidden_states.is_cuda and not torch.compiler.is_compiling():
+        from . import _rope_triton
+
+        if _rope_triton.supported(hidden_states, freqs_cos, freqs_sin):
+            return _rope_triton.rotate(hidden_states, freqs_cos, freqs_sin)
     x1, x2 = hidden_states.unflatten(-1, (-1, 2)).unbind(-1)
     cos, sin = freqs_cos[..., 0::2], freqs_sin[..., 1::2]
     out = torch.empty_like(hidden_states)

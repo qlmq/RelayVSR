@@ -284,6 +284,35 @@ The kernels are compiled per frame size on first use and cached. With an empty
 cache, the first window took 29 s with all four options (13 s with none), and
 the next two about 2 s, at 1080p.
 
+## Flash frames as a CUDA graph
+
+With the `int8` options the GPU finishes Flash's kernels at 1080p faster than
+Python launches them: a 128×72 input, with almost no work for the GPU, still
+took 0.43–0.49 s per window. After the first frame of a window every frame
+launches the same kernels on the same shapes, so with `--flash-attention int8`
+one frame (LR encoder, 10 blocks and pixel head) is recorded as a CUDA graph
+and replayed with one call (`refvsr_inference/models/flash/_frame_graph.py`).
+
+- The kernels are the same, so the output is bit-identical (FFV1 frame hashes
+  with `--flash-attention int8` alone, with two and with all four options, and
+  at 1080p and 1440p output).
+- The graph works on fixed buffers. A new window's condition KV is written
+  over the recorded one, and the previous frame's KV stays in place.
+- It is used up to 16,384 Flash tokens per frame (about 1440p output). Above
+  that the GPU is the limit and the graph would only hold memory.
+
+Interleaved runs with all four `int8` options (76 frames, window medians, 3
+rounds for libx264 and 2 for NVENC):
+
+| Output | Codec | Without the graph | With it |
+|---|---|---|---|
+| 1280×720 | libx264 | 0.502 s | 0.308 s (−39%) |
+| 1920×1080 | libx264 | 0.581 s | 0.508 s (−13%) |
+| 1920×1080 | hevc_nvenc | 0.565 s | 0.537 s (−5%) |
+
+At 1440p output the window time did not change (0.89 s, one run). The GPU peak
+rises by about 0.1 GB, which `auto` takes into account.
+
 ## Other changes that affect speed or memory
 
 | Change | Effect |

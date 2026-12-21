@@ -9,7 +9,7 @@
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
 # 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8 and
-# --wan-attention int8.
+# --wan-attention int8; Flash's frames replayed as a CUDA graph with INT8 attention.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -36,6 +36,7 @@ from refvsr_inference.checkpoints import load_checkpoints, wan_memory_profile  #
 from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
 from refvsr_inference.media import FrameCount, VideoWriter, input_fps, input_size, iter_frames  # noqa: E402
+from refvsr_inference.models.flash._frame_graph import FrameGraph  # noqa: E402
 from refvsr_inference.models.flash.model import FlashVSRConditionNet  # noqa: E402
 from refvsr_inference.models.wan.sampling import WanVSRPipeline  # noqa: E402
 from refvsr_inference.runtime.offload import GIB, nvenc_bytes, plan_offload, wan_tokens_per_frame  # noqa: E402
@@ -195,6 +196,7 @@ def plan_wan_offload(args, device, dtype, encoder):
     if args.flash_attention == "int8":
         flash_tokens = -(-height // 4) * -(-width // 4)
         other += FlashVSRConditionNet.int8_attention_bytes(profile["flash_variant"], flash_tokens)
+        other += FrameGraph.memory_bytes(flash_tokens)
     if args.flash_linear == "int8":
         other += profile["flash_bytes"] // 2  # INT8 copies of (most of) Flash's weights
     plan = plan_offload(
@@ -278,6 +280,8 @@ def main(args):
         flash.use_int8_attention()
     if args.flash_linear == "int8":
         flash.use_int8_linear()
+    if args.flash_attention == "int8":
+        flash.use_frame_graph()  # after the other options: it records their kernels
     if args.wan_attention == "int8":
         wan.use_int8_attention()
     sampler = WanVSRPipeline(

@@ -94,7 +94,8 @@ shifted. Now:
 
 ## Encoding
 
-*Fork.* The options and the built-in tuning follow FlashVSR+.
+*Fork.* The options follow FlashVSR+. Without any, the encoder settings are the
+original's (libx264, `fast`, CRF 18, `yuv420p`).
 
 | Option | |
 |---|---|
@@ -110,31 +111,30 @@ shifted. Now:
 The extra parameters come after the built-in ones and override them. Those of an
 encoder other than the chosen one are ignored.
 
-Defaults per codec:
+Defaults per codec (those of the codecs the original does not have aim at about
+the same quality as its libx264; they are estimates, not measured):
 
 | Codec | Preset | Quality | Pixel format | Other pixel formats | Containers |
 |---|---|---|---|---|---|
 | `libx264` | `fast` | CRF 18 | `yuv420p` | `yuv444p`, `yuv420p10le`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
-| `libx265` | `slow` | CRF 16 | `yuv420p10le` | `yuv420p`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
-| `hevc_nvenc` | `p7`, tune `uhq` | CQ 16 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
-| `h264_nvenc` | `p7`, tune `hq` | CQ 16 | `yuv420p` | `yuv444p` | mp4, mov, mkv |
-| `av1_nvenc` | `p7`, tune `uhq` | CQ 20 | `yuv420p10le` | `yuv420p` | mp4, mkv |
-| `libsvtav1` | `2`, tune VQ | CRF 16 | `yuv420p10le` | `yuv420p` | mp4, mkv |
+| `libx265` | `medium` | CRF 20 | `yuv420p10le` | `yuv420p`, `yuv422p10le`, `yuv444p10le` | mp4, mov, mkv |
+| `hevc_nvenc` | `p5`, tune `hq` | CQ 21 | `yuv420p10le` | `yuv420p` | mp4, mov, mkv |
+| `h264_nvenc` | `p5`, tune `hq` | CQ 19 | `yuv420p` | `yuv444p` | mp4, mov, mkv |
+| `av1_nvenc` | `p5`, tune `hq` | CQ 26 | `yuv420p10le` | `yuv420p` | mp4, mkv |
+| `libsvtav1` | `6`, tune `vq` | CRF 25 | `yuv420p10le` | `yuv420p` | mp4, mkv |
 | `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mkv |
 
 Tunes and built-in parameters:
 
 | Codec | Tunes (default first) | Built-in parameters |
 |---|---|---|
-| `libx264` | `none`, `film`, `animation`, `grain`, `stillimage`, `psnr`, `ssim`, `fastdecode`, `zerolatency` | `aq-mode=3:bframes=8` |
-| `libx265` | `none`, `grain`, `psnr`, `ssim`, `fastdecode`, `zerolatency`, `animation` | `aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:bframes=8` |
-| `hevc_nvenc`, `av1_nvenc` | `uhq`, `none`, `hq`, `ll`, `ull`, `lossless` | see below |
+| `libx264` | `none`, `film`, `animation`, `grain`, `stillimage`, `psnr`, `ssim`, `fastdecode`, `zerolatency` | none |
+| `libx265` | `none`, `grain`, `psnr`, `ssim`, `fastdecode`, `zerolatency`, `animation` | none |
+| `hevc_nvenc`, `av1_nvenc` | `hq`, `none`, `uhq`, `ll`, `ull`, `lossless` | see below |
 | `h264_nvenc` | `hq`, `none`, `ll`, `ull`, `lossless` | see below |
 | `libsvtav1` | `vq`, `psnr`, `ssim`, `ms-ssim`, `vmaf` | `enable-variance-boost=1:lp=5` |
 
-- The built-in parameters apply after the tune. With `libx265` they override all
-  that `psnr`, `ssim` and `animation` set, so these give the same output as
-  `none`; `zerolatency` drops `bframes=8`, which it does not allow.
+- Extra parameters apply after the tune and override what it sets.
 - `lossless` ignores `--video-quality` and turns adaptive quantization off, which
   NVENC does not allow with it. The RTX 40 series has no lossless AV1.
 - `lp` of `libsvtav1` also sets its memory: at 4K about 11 GiB at 5 and 20 GiB at
@@ -143,8 +143,8 @@ Tunes and built-in parameters:
   spatial and temporal AQ, 20 frames of lookahead and 4 B-frames;
   `hevc_nvenc` is capped at 80 Mbit/s. FFV1 is version 3, intra-only, with 24
   slices and CRCs.
-- `libsvtav1` is the slowest codec at its default preset, and holds up to about 140
-  frames: the upscaling waits when it falls behind, and after the last progress
+- `libsvtav1` holds up to about 140 frames: the upscaling waits when it falls
+  behind (at 4K with slow presets), and after the last progress
   line it still encodes those frames ([measured](performance.md#svt-av1)). SVT-AV1
   itself advises against presets 10–13 for normal use, and at 4K uses 9 for them.
 - FFmpeg does not write AV1 to `.mov`.
@@ -160,7 +160,7 @@ Tunes and built-in parameters:
   accept, and an encoder that cannot open (e.g. no NVENC GPU) fail before the
   models load.
 
-A line such as `Encoder: hevc_nvenc, p7, uhq, cq 16, yuv420p10le, BT.709
+A line such as `Encoder: hevc_nvenc, p5, hq, cq 21, yuv420p10le, BT.709
 limited range` shows the settings used.
 
 ## Memory planning
@@ -194,7 +194,7 @@ using the GPU), or the RAM is too small for the page-locked part, the run
 stops with a `MemoryError` before the models load. So it does on Windows when the
 virtual memory (RAM and page file, in which Windows counts GPU memory too) has too
 little left: about 21 GiB at 1080p and 31 GiB at 4K, and with `libsvtav1` at its
-default preset 3 GiB more at 1080p and 12 GiB more at 4K. Numbers given by hand are
+default preset 3 GiB more at 1080p and 9 GiB more at 4K (12 GiB with presets 0–2). Numbers given by hand are
 used as given, with a warning if they may not fit.
 
 ## Progress and cancellation

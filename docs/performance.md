@@ -4,7 +4,7 @@
 
 Measured on Windows 11 with an RTX 4070 Ti Super (16 GB), 80 frames,
 `--window-size 16` and bf16, unless noted. "Window" is the time for one window
-of 15 frames after the first; "GPU peak" is the whole GPU's memory use as
+of 15 frames after the first; NVENC ran with `p7`, `uhq` and CQ 16; "GPU peak" is the whole GPU's memory use as
 `nvidia-smi` reports it (other programs included, about 0.8 GB here).
 
 ## Results
@@ -170,7 +170,7 @@ Page-locked buffers are now registered at their exact size: PyTorch's
 ## SVT-AV1
 
 960×540 → 3840×2160 and 480×270 → 1920×1080, 230 frames, all four `int8`,
-`--window-size 24`, `medium` range, 32 threads. The time includes writing out the
+`--window-size 24`, `medium` range, 32 threads, `libsvtav1` at CRF 16. The time includes writing out the
 frames the encoder still holds; "reserved" is what SVT-AV1 allocates when it opens:
 
 | Output | Codec | Time | Frames/s | Reserved | RAM peak of the process |

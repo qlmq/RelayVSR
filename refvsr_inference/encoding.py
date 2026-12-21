@@ -2,8 +2,10 @@
 # Licensed under the Apache License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
-The options, the built-in tuning and the non-x264 defaults follow FlashVSR+;
-libx264 keeps RelayVSR's original preset, CRF and format (fast, 18, 8-bit 4:2:0).
+The options follow FlashVSR+. libx264 keeps RelayVSR's original settings (fast,
+CRF 18, 8-bit 4:2:0, no tuning); the other codecs, which the original does not
+have, default to roughly the same quality (estimated, not measured). A front end
+that wants more passes its own presets and parameters.
 """
 
 from __future__ import annotations
@@ -35,14 +37,6 @@ NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
 H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")
 # SVT-AV1's numbers for its tunes; 3 (IQ) is only for all-intra and low delay.
 SVTAV1_TUNES = {"vq": "0", "psnr": "1", "ssim": "2", "ms-ssim": "4", "vmaf": "5"}
-
-# On top of the preset and the tune: AQ biased towards dark scenes, psychovisual
-# settings that keep grain and texture, no SAO and weaker deblocking (both blur the
-# detail super-resolution makes), and more B-frames.
-X265_PARAMS = (
-    "aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:bframes=8"
-)
-X264_PARAMS = "aq-mode=3:bframes=8"
 
 # Constant-quality NVENC: VBR with CQ and no bitrate target, a full-resolution
 # second pass, spatial and temporal AQ, 20 frames of lookahead, and four
@@ -101,31 +95,31 @@ class CodecSpec:
 CODECS = {
     "libx264": CodecSpec(
         "x264", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p",
-        X26X_PRESETS, "fast", 18.0, tunes=X264_TUNES, tune="none", params=X264_PARAMS,
+        X26X_PRESETS, "fast", 18.0, tunes=X264_TUNES, tune="none",
     ),
     "libx265": CodecSpec(
-        "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "slow", 16.0,
-        tunes=X265_TUNES, tune="none", params=f"log-level=warning:{X265_PARAMS}",
+        "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "medium", 20.0,
+        tunes=X265_TUNES, tune="none", params="log-level=warning",
     ),
     "hevc_nvenc": CodecSpec(
-        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p7", 16.0,
-        tunes=NVENC_TUNES, tune="uhq", options={**NVENC_OPTIONS, **HEVC_NVENC_RATE_LIMIT},
+        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p5", 21.0,
+        tunes=NVENC_TUNES, tune="hq", options={**NVENC_OPTIONS, **HEVC_NVENC_RATE_LIMIT},
     ),
     # 10-bit H.264 NVENC needs an RTX 50 series GPU, so it is not offered.
     "h264_nvenc": CodecSpec(
         "nvenc", {"yuv420p": "yuv420p", "yuv444p": "yuv444p"}, "yuv420p", NVENC_PRESETS,
-        "p7", 16.0, tunes=H264_NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
+        "p5", 19.0, tunes=H264_NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
     ),
     # AV1 NVENC (RTX 40 series and newer): CQ 0-63, 4:2:0 only.
     "av1_nvenc": CodecSpec(
-        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p7", 20.0,
-        max_quality=63, tunes=NVENC_TUNES, tune="uhq", options=NVENC_OPTIONS,
+        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p5", 26.0,
+        max_quality=63, tunes=NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
         containers=_AV1_CONTAINERS,
     ),
     # AV1 on the CPU: integer CRF 0-63, 4:2:0 only.
     "libsvtav1": CodecSpec(
         "svtav1", {"yuv420p": "yuv420p", "yuv420p10le": "yuv420p10le"}, "yuv420p10le",
-        SVTAV1_PRESETS, "2", 16.0, max_quality=63,
+        SVTAV1_PRESETS, "6", 25.0, max_quality=63,
         tunes=tuple(SVTAV1_TUNES), tune="vq", params=SVTAV1_PARAMS, containers=_AV1_CONTAINERS,
     ),
     # Lossless, intra-only; Matroska only.
@@ -221,14 +215,12 @@ def add_video_encoder_args(parser):
         help="libx265 thread pool size (1 or more), libx264 / ffv1 threads (0: automatic); not "
         "for NVENC and libsvtav1 (--svtav1-params lp=N) (default: automatic)",
     )
-    for name, spec, builtin in (
-        ("x265", "libx265", X265_PARAMS), ("x264", "libx264", X264_PARAMS),
-        ("svtav1", "libsvtav1", SVTAV1_PARAMS),
+    for name, builtin in (
+        ("x265", ""), ("x264", ""), ("svtav1", f", overriding the built-in {SVTAV1_PARAMS}"),
     ):
         group.add_argument(
             f"--{name}-params", default="", metavar="KEY=VALUE:...",
-            help=f"extra {spec} parameters, added after the built-in {builtin} and overriding "
-            "them; ignored with other codecs",
+            help=f"extra lib{name} parameters{builtin}; ignored with other codecs",
         )
     group.add_argument(
         "--nvenc-options", default="", metavar="OPTIONS",
@@ -359,8 +351,6 @@ class VideoEncoder:
         if name == "x265" and self.threads is not None:
             params["pools"] = str(self.threads)
         params |= _parse_params(self.spec.params, "")
-        if name == "x265" and self.resolved_tune == "zerolatency":
-            del params["bframes"]  # x265 refuses B-frames without lookahead
         for key, value in _parse_params(getattr(self, f"{name}_params"), f"--{name}-params").items():
             params.pop(key, None)  # after the built-in ones, which it may refine
             params[key] = value
@@ -373,10 +363,10 @@ class VideoEncoder:
             options["preset"] = self.resolved_preset
         if spec.family != "svtav1" and self.resolved_tune not in (None, "none"):
             options["tune"] = self.resolved_tune
-        if spec.params:
-            params = ":".join(f"{key}={value}" for key, value in self.params().items())
-            options[f"{spec.family}-params"] = params
         if spec.family in ("x264", "x265", "svtav1"):
+            params = ":".join(f"{key}={value}" for key, value in self.params().items())
+            if params:
+                options[f"{spec.family}-params"] = params
             options["crf"] = f"{self.resolved_quality:g}"
         elif spec.family == "nvenc":
             options["cq"] = f"{self.resolved_quality:g}"

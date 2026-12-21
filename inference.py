@@ -10,7 +10,8 @@
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
 # 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8,
 # --wan-attention int8 and --flash-attention-range; Flash's frames replayed as a CUDA
-# graph with INT8 attention; the 2x model (--model-scale 2).
+# graph with INT8 attention; the 2x model (--model-scale 2); --height,
+# which chooses the model and resizes the input for it.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -33,15 +34,38 @@ os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 import psutil  # noqa: E402
 import torch  # noqa: E402
 
-from refvsr_inference.checkpoints import checkpoint_scale, load_checkpoints, wan_memory_profile  # noqa: E402
+from refvsr_inference.checkpoints import (  # noqa: E402
+    check_pair,
+    flash_scale,
+    load_checkpoints,
+    wan_memory_profile,
+    wan_scale,
+)
 from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
-from refvsr_inference.media import FrameCount, VideoWriter, input_fps, input_size, iter_frames  # noqa: E402
+from refvsr_inference.media import (  # noqa: E402
+    FrameCount,
+    VideoWriter,
+    input_fps,
+    input_pixel_aspect,
+    input_size,
+    iter_frames,
+)
 from refvsr_inference.models.flash._frame_graph import FrameGraph  # noqa: E402
 from refvsr_inference.models.flash.model import FlashVSRConditionNet  # noqa: E402
 from refvsr_inference.models.wan.sampling import WanVSRPipeline  # noqa: E402
-from refvsr_inference.runtime.offload import GIB, nvenc_bytes, plan_offload, wan_tokens_per_frame  # noqa: E402
+from refvsr_inference.runtime.offload import (  # noqa: E402
+    GIB,
+    MARGIN,
+    PROCESS_MEMORY,
+    ROOMY_MARGIN,
+    available_commit,
+    nvenc_bytes,
+    plan_offload,
+    wan_tokens_per_frame,
+)
 from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame  # noqa: E402
+from refvsr_inference.sizing import SIZE_MULTIPLE, choose_model_scale, size_for_height  # noqa: E402
 
 
 def parse_args():
@@ -55,21 +79,26 @@ def parse_args():
         "--output", type=Path, required=True,
         help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1)",
     )
-    weights = project_root / "weights"
     parser.add_argument(
-        "--model-scale", type=int, choices=[4, 2],
-        help="Which model: 4x (default, the original one) or 2x (LightX2V's). It "
-        "chooses the default checkpoints; checkpoints given by hand decide it themselves",
+        "--height", type=output_height,
+        help="Output height, a multiple of 4, such as 1080 or 2160. The width follows the "
+        "input's display aspect ratio, rounded to a multiple of 4, and the input is resized to "
+        "what the model needs (default: exactly the model's scale times the input)",
+    )
+    parser.add_argument(
+        "--model-scale", choices=["auto", "2", "4"], default="auto",
+        help="Which model: 4 (the original) or 2 (LightX2V's). auto (default): with --height "
+        "the better one for the enlargement, otherwise 4. Checkpoints given by hand decide it",
     )
     parser.add_argument(
         "--wan-checkpoint", type=Path,
-        help="Wan checkpoint (default: weights/wan.safetensors, with --model-scale 2 "
+        help="Wan checkpoint (default: weights/wan.safetensors, for the 2x model "
         "weights/wan_x2.safetensors)",
     )
     parser.add_argument(
         "--flash-checkpoint", type=Path,
-        help="Flash checkpoint (default: weights/flash.safetensors, S step-60000 EMA; with "
-        "--model-scale 2 weights/flash_x2.safetensors)",
+        help="Flash checkpoint (default: weights/flash.safetensors, S step-60000 EMA; for "
+        "the 2x model weights/flash_x2.safetensors)",
     )
     parser.add_argument("--window-size", type=int, default=16, help="Reference interval + 1")
     parser.add_argument("--fps", help="Override FPS; required for frame directories")
@@ -128,13 +157,10 @@ def parse_args():
         f"like Ctrl+C (exit status {CANCELED_EXIT_CODE}) when a 'cancel' line arrives on stdin",
     )
     add_video_encoder_args(parser)
-    args = parser.parse_args()
-    suffix = "_x2" if args.model_scale == 2 else ""
-    args.wan_checkpoint = args.wan_checkpoint or weights / f"wan{suffix}.safetensors"
-    args.flash_checkpoint = args.flash_checkpoint or weights / f"flash{suffix}.safetensors"
-    return args
+    return parser.parse_args()
 
 
+WEIGHTS = Path(__file__).resolve().parent / "weights"
 PROGRESS_PREFIX = "@@progress "
 # Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
 CANCELED_EXIT_CODE = 130
@@ -193,9 +219,57 @@ def offload_count(value):
     return count
 
 
-def plan_wan_offload(args, scale, device, dtype, encoder):
+def output_height(value):
+    try:
+        height = int(value)
+    except ValueError:
+        height = 0
+    if height < SIZE_MULTIPLE or height % SIZE_MULTIPLE:
+        raise argparse.ArgumentTypeError(f"expected a multiple of {SIZE_MULTIPLE}")
+    return height
+
+
+def choose_model(args, input_height):
+    """The model's scale (2 or 4). Fills in the checkpoints not given.
+
+    Checkpoints given by hand decide it, then --model-scale; auto takes the 4x
+    model without --height and what sizing.choose_model_scale says with it.
+    """
+    given = [
+        (path, read)
+        for path, read in ((args.wan_checkpoint, wan_scale), (args.flash_checkpoint, flash_scale))
+        if path is not None
+    ]
+    require_checkpoints([path for path, _ in given])
+    wanted = None if args.model_scale == "auto" else int(args.model_scale)
+    if given:
+        scale = check_pair(given[0][0], given[1][0]) if len(given) == 2 else given[0][1](given[0][0])
+        if wanted not in (None, scale):
+            raise ValueError(
+                f"--model-scale {wanted} was given, but {given[0][0]} is a {scale}x checkpoint."
+            )
+    elif wanted is not None:
+        scale = wanted
+    else:
+        scale = 4 if args.height is None else choose_model_scale(args.height, input_height)
+    suffix = "_x2" if scale == 2 else ""
+    args.wan_checkpoint = args.wan_checkpoint or WEIGHTS / f"wan{suffix}.safetensors"
+    args.flash_checkpoint = args.flash_checkpoint or WEIGHTS / f"flash{suffix}.safetensors"
+    require_checkpoints((args.wan_checkpoint, args.flash_checkpoint), f" (for the {scale}x model)")
+    check_pair(args.wan_checkpoint, args.flash_checkpoint)
+    return scale
+
+
+def require_checkpoints(paths, purpose=""):
+    missing = [str(p) for p in paths if p.suffix != ".safetensors" or not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"RelayVSR checkpoint not found{purpose}: {', '.join(missing)}")
+
+
+def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     """(Wan blocks streamed from CPU memory, of those with their KV cache),
-    chosen from the input size and the free GPU memory unless given."""
+    chosen from the size the models see (``lr_size``; ``size`` is the input's)
+    and the free GPU memory unless given."""
     given_blocks, given_kv = (
         None if value == "auto" else value for value in (args.wan_offload_blocks, args.wan_offload_kv)
     )
@@ -206,7 +280,7 @@ def plan_wan_offload(args, scale, device, dtype, encoder):
     profile = wan_memory_profile(
         args.wan_checkpoint, args.flash_checkpoint, dtype, wan_linear=args.wan_linear
     )
-    height, width = input_size(args.input)
+    height, width = lr_size
     stride = 32 // scale  # LR pixels per Wan token
     if given_blocks is not None:
         given_blocks = min(given_blocks, profile["blocks"])
@@ -215,6 +289,8 @@ def plan_wan_offload(args, scale, device, dtype, encoder):
     free, _ = torch.cuda.mem_get_info(device)
     reserve = nvenc_bytes(scale * height, scale * width) if encoder.spec.family == "nvenc" else 0
     other = profile["other_bytes"]
+    if lr_size != size:  # an input frame, as uint8 and FP32, while it is resized
+        other += 3 * 5 * size[0] * size[1]
     if args.flash_attention == "int8":
         latent = 16 // scale  # LR pixels per Flash token
         flash_tokens = -(-height // latent) * -(-width // latent)
@@ -222,7 +298,7 @@ def plan_wan_offload(args, scale, device, dtype, encoder):
         other += FrameGraph.memory_bytes(flash_tokens)
     if args.flash_linear == "int8":
         other += profile["flash_bytes"] // 2  # INT8 copies of (most of) Flash's weights
-    plan = plan_offload(
+    sizes = dict(
         height=height, width=width, blocks=profile["blocks"],
         block_bytes=profile["block_bytes"], other_bytes=other,
         kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width, stride),
@@ -230,17 +306,36 @@ def plan_wan_offload(args, scale, device, dtype, encoder):
         reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
         stride=stride,
     )
-    print_line(f"Memory: {plan.describe()}")
-    if plan.pinned:
+    available = psutil.virtual_memory().available
+
+    def ram_needed(plan):
         # Loading holds the whole checkpoint in RAM while the streamed part is
         # copied to pinned memory; the KV caches are pinned at the first frame.
-        needed = plan.pinned + profile["checkpoint_bytes"]
-        available = psutil.virtual_memory().available
-        if needed + 2 * GIB > available:
-            raise MemoryError(
-                f"Streaming Wan from CPU memory needs about {needed / GIB:.1f} GiB of RAM; "
-                f"{available / GIB:.1f} GiB is available."
-            )
+        return plan.pinned + profile["checkpoint_bytes"] if plan.pinned else 0
+
+    plan = None
+    if None in (given_blocks, given_kv):
+        try:
+            plan = plan_offload(**sizes, margin=ROOMY_MARGIN)
+        except MemoryError:
+            pass
+    if plan is None or ram_needed(plan) + 2 * GIB > available:
+        plan = plan_offload(**sizes, margin=MARGIN)
+    print_line(f"Memory: {plan.describe()}")
+    needed = ram_needed(plan)
+    if needed and needed + 2 * GIB > available:
+        raise MemoryError(
+            f"Streaming Wan from CPU memory needs about {needed / GIB:.1f} GiB of RAM; "
+            f"{available / GIB:.1f} GiB is available."
+        )
+    commit = available_commit()
+    needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + PROCESS_MEMORY
+    if commit is not None and needed > commit:
+        raise MemoryError(
+            f"This run needs about {needed / GIB:.0f} GiB of virtual memory (RAM and page file; "
+            f"Windows counts GPU memory in it); {commit / GIB:.1f} GiB is available. "
+            "Close other programs or enlarge the page file."
+        )
     if plan.peak > plan.budget:
         sys.stderr.write("Warning: the given offload counts may not fit in GPU memory.\n")
         sys.stderr.flush()
@@ -257,14 +352,17 @@ def main(args):
         raise ValueError("Input and output must differ.")
     if args.output.exists() and not args.overwrite:
         raise FileExistsError(f"Output exists: {args.output}; use --overwrite to replace it.")
-    for checkpoint in (args.wan_checkpoint, args.flash_checkpoint):
-        if checkpoint.suffix != ".safetensors" or not checkpoint.is_file():
-            raise FileNotFoundError(f"RelayVSR checkpoint not found: {checkpoint}")
-    scale = checkpoint_scale(args.wan_checkpoint, args.flash_checkpoint)
-    if args.model_scale not in (None, scale):
-        raise ValueError(f"--model-scale {args.model_scale} was given, but the checkpoints are {scale}x.")
     torch.set_num_threads(args.cpu_threads)
     fps = input_fps(args.input, args.fps)
+    size = lr_size = input_size(args.input)
+    scale = choose_model(args, size[0])
+    if args.height is not None:
+        height, width = size_for_height(args.height, *size, input_pixel_aspect(args.input))
+        lr_size = height // scale, width // scale
+    encoder.check_size(scale * lr_size[0], scale * lr_size[1])
+    print_line(f"Output size: {scale * lr_size[1]}x{scale * lr_size[0]}")
+    resized = "" if lr_size == size else f", input resized to {lr_size[1]}x{lr_size[0]}"
+    print_line(f"Model: x{scale}{resized}")
     encoder.preflight(fps)
     print_line(f"Encoder: {encoder.describe()}, BT.709 limited range")
     colors, hdr = probe_colors(args.input)
@@ -297,7 +395,9 @@ def main(args):
     if args.wan_attention == "int8" and args.dtype == "fp32":
         raise ValueError("--wan-attention int8 needs --dtype bf16 or fp16.")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    streamed_blocks, streamed_kv = plan_wan_offload(args, scale, device, dtype, encoder)
+    streamed_blocks, streamed_kv = plan_wan_offload(
+        args, scale, size, lr_size, device, dtype, encoder
+    )
     wan, flash = load_checkpoints(
         args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
@@ -337,6 +437,7 @@ def main(args):
         compute_dtype=dtype,
         window_size=args.window_size,
         seed=args.seed,
+        lr_size=lr_size,
     )
     # Decoding ahead into page-locked memory keeps the GPU from waiting for
     # the next input frame and makes its upload asynchronous.

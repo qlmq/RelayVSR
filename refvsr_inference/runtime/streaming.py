@@ -1,5 +1,5 @@
 # Modified in this fork (2026-12-21): the 2x model (Wan reads the native frame and
-# the padding grid follows the scale).
+# the padding grid follows the scale); optional resizing of the input (lr_size).
 """Bounded-lookahead collaboration with immediate, ordered frame delivery."""
 
 from __future__ import annotations
@@ -34,15 +34,22 @@ class OutputFrame:
     timings: tuple[tuple[str, DeviceSpan], ...] = ()
 
 
-def prepare_lr(frame: torch.Tensor, *, device, dtype, stride: int = 8):
-    """Normalize native RGB and pad for the Wan latent/patch grid."""
+def prepare_lr(frame: torch.Tensor, *, device, dtype, stride: int = 8, size=None):
+    """Normalize native RGB and pad for the Wan latent/patch grid; with ``size``
+    (height, width), resize it to that first, if it is another size."""
     if frame.ndim != 3 or frame.shape[0] != 3 or frame.dtype != torch.uint8:
         raise ValueError("Streaming input must be uint8 RGB [3,H,W].")
     h, w = frame.shape[-2:]
     if min(h, w) <= 0:
         raise ValueError("Frame dimensions must be positive.")
-    x = frame.unsqueeze(0).to(device=device, non_blocking=True).to(dtype)
-    x = x.div(127.5).sub(1.0)
+    x = frame.unsqueeze(0).to(device=device, non_blocking=True)
+    if size is None or (h, w) == tuple(size):
+        x = x.to(dtype).div(127.5).sub(1.0)
+    else:
+        # antialias: the filter widens when shrinking, so nothing folds back.
+        h, w = size
+        x = F.interpolate(x.float(), size=(h, w), mode="bicubic", align_corners=False, antialias=True)
+        x = x.clamp_(0, 255).div_(127.5).sub_(1.0).to(dtype)
     return F.pad(x, (0, (-w) % stride, 0, (-h) % stride), mode="replicate")
 
 
@@ -67,6 +74,7 @@ class CollaborativeFrameStream:
         seed=42,
         reuse_endpoint_kv=True,
         precompute_rope=True,
+        lr_size=None,
     ):
         if window_size < 2:
             raise ValueError("Collaborative window_size must be at least 2.")
@@ -88,6 +96,8 @@ class CollaborativeFrameStream:
         self.device = torch.device(device)
         self.dtype = compute_dtype
         self.window_size = int(window_size)
+        # (height, width) to resize the frames to before the models; None: as they are.
+        self.lr_size = None if lr_size is None else tuple(lr_size)
         self.seed = seed
         self.reuse_endpoint_kv = reuse_endpoint_kv
         self.precompute_rope = precompute_rope
@@ -118,7 +128,7 @@ class CollaborativeFrameStream:
         if first.index != 0:
             raise ValueError("A new stream must start at frame 0.")
         shape = tuple(first.rgb.shape)
-        h, w = shape[-2:]
+        h, w = self.lr_size or shape[-2:]
         stride = self.stride
         ph, pw = h + (-h) % stride, w + (-w) % stride
         self.prepare(h, w)
@@ -135,7 +145,9 @@ class CollaborativeFrameStream:
 
         def keyframe(packet):
             span = DeviceSpan(self.device)
-            native = prepare_lr(packet.rgb, device=self.device, dtype=self.dtype, stride=stride)
+            native = prepare_lr(
+                packet.rgb, device=self.device, dtype=self.dtype, stride=stride, size=(h, w)
+            )
             if self.scale == 4:
                 lq_frame, latent_stride = (
                     F.interpolate(native, scale_factor=4, mode="bilinear", align_corners=False), 16
@@ -198,7 +210,9 @@ class CollaborativeFrameStream:
             pending_timings.append(("flash_condition", span.finish()))
             for offset, packet in enumerate(window):
                 span = DeviceSpan(self.device)
-                native = prepare_lr(packet.rgb, device=self.device, dtype=self.dtype, stride=stride)
+                native = prepare_lr(
+                    packet.rgb, device=self.device, dtype=self.dtype, stride=stride, size=(h, w)
+                )
                 kwargs = {}
                 if offset == 0 and not self.reuse_endpoint_kv:
                     kwargs = {

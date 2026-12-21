@@ -3,7 +3,7 @@
 # wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
 # (2026-12-21: also the Flash variant). 2026-12-21: optional INT8 linear layers in
 # Wan's blocks (wan_linear="int8"), and Flash's size. The 2x checkpoints
-# (relayvsr-*-x2-v1), and checkpoint_scale().
+# (relayvsr-*-x2-v1), and wan_scale() / flash_scale().
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -36,18 +36,26 @@ def _read_config(handle, formats, name):
     return scale, config
 
 
-def checkpoint_scale(wan_path, flash_path):
-    """The upscaling factor (4 or 2) of a pair of checkpoints, which must agree."""
-    with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
-        wan_scale, _ = _read_config(handle, WAN_FORMATS, "Wan")
-    with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
-        flash_scale, _ = _read_config(handle, FLASH_FORMATS, "Flash")
-    if wan_scale != flash_scale:
+def wan_scale(path):
+    """The upscaling factor (4 or 2) of a Wan checkpoint."""
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        return _read_config(handle, WAN_FORMATS, "Wan")[0]
+
+
+def flash_scale(path):
+    """The upscaling factor (4 or 2) of a Flash checkpoint."""
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        return _read_config(handle, FLASH_FORMATS, "Flash")[0]
+
+
+def check_pair(wan_path, flash_path):
+    """The scale of two checkpoints, which must agree."""
+    wan, flash = wan_scale(wan_path), flash_scale(flash_path)
+    if wan != flash:
         raise ValueError(
-            f"The checkpoints do not go together: {wan_path} is {wan_scale}x, "
-            f"{flash_path} is {flash_scale}x."
+            f"The checkpoints do not go together: {wan_path} is {wan}x, {flash_path} is {flash}x."
         )
-    return wan_scale
+    return wan
 
 
 @torch.no_grad()
@@ -69,7 +77,7 @@ def load_checkpoints(
         raise ValueError(f"Unknown Wan linear layer type: {wan_linear}")
     if wan_linear == "int8" and torch.device(device).type != "cuda":
         raise ValueError("INT8 Wan linear layers need a CUDA device.")
-    checkpoint_scale(wan_path, flash_path)  # a matching pair
+    check_pair(wan_path, flash_path)
     with safe_open(str(wan_path), framework="pt", device="cpu") as handle:
         _, wan_config = _read_config(handle, WAN_FORMATS, "Wan")
         prompt_shape = handle.get_slice("prompt_embeds").get_shape()

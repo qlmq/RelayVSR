@@ -4,9 +4,11 @@
 
 ```bash
 python inference.py --input input.mp4 --output output_x4.mp4
+python inference.py --input input.mp4 --height 2160 --output output_4k.mp4
 ```
 
-The output is exactly 4× the input in each direction (2× with `--model-scale 2`) and keeps the input's
+The output is exactly 4× the input in each direction (2× with `--model-scale 2`),
+or as high as `--height` says (see [Output size](#output-size)), and keeps the input's
 frame rate. Only video is written: audio, subtitles and chapters are not
 copied (mux them from the input afterwards if needed). The output is written to
 a temporary file `.refvsr-*.<extension>` next to it and renamed when complete,
@@ -20,6 +22,7 @@ Options marked *fork* were added in this fork; the rest are the original's.
 |---|---|---|
 | `--input` | `assets/demo/input.mp4` | A video, or a directory of images in name order (then `--fps` is required). |
 | `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `.mkv` only for `--video-codec ffv1`. |
+| `--height` | — | *Fork.* Output height, a multiple of 4. See [Output size](#output-size). |
 | `--overwrite` | off | Replace an existing output. |
 | `--fps` | the input's | Override the frame rate; required for image directories. |
 | `--start-frame` | 0 | Skip frames at the start. |
@@ -29,9 +32,9 @@ Options marked *fork* were added in this fork; the rest are the original's.
 
 | Option | Default | |
 |---|---|---|
-| `--model-scale` | 4 | *Fork.* `4`: the original model. `2`: LightX2V's 2× model ([Model files](installation.md#model-files)). It chooses the default checkpoints below; the checkpoints themselves decide the scale, so with both given by hand it is not needed, and a contradiction is an error before the models load. Speed and GPU memory depend on the output size, not on the scale ([measurements](performance.md#2-model)). |
-| `--wan-checkpoint` | `weights/wan.safetensors` | `weights/wan_x2.safetensors` with `--model-scale 2`. |
-| `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. `weights/flash_x2.safetensors` with `--model-scale 2`. |
+| `--model-scale` | `auto` | *Fork.* `4`: the original model. `2`: LightX2V's 2× model ([Model files](installation.md#model-files)). `auto`: with `--height`, `4` from an enlargement of 4 on and `2` below; without it, `4`. Checkpoints given by hand decide the scale (one is enough: the other default follows), and a contradiction is an error before the models load. Speed and GPU memory depend on the output size, not on the scale ([measurements](performance.md#2-model)). |
+| `--wan-checkpoint` | `weights/wan.safetensors` | `weights/wan_x2.safetensors` for the 2× model. |
+| `--flash-checkpoint` | `weights/flash.safetensors` | S, step 60000, EMA. `weights/flash_x2.safetensors` for the 2× model. |
 | `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
 | `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
 | `--flash-attention` | `bf16` | `int8`: Flash's local attention with INT8 queries and keys and FP16 probabilities and values (CUDA). Windows about 12% faster at 1080p and 4K output; the output changes slightly (about 54 dB PSNR against `bf16`); the GPU keeps INT8/FP16 copies of each window's condition keys and values (about 64 MB at 1080p, 256 MB at 4K output). Up to about 1440p output, it also replays Flash's frames as a CUDA graph (faster, about 0.1 GB, same output; see [Speed and memory](performance.md#flash-frames-as-a-cuda-graph)). See [Speed and memory](performance.md#int8-local-attention). |
@@ -42,6 +45,35 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | `--seed` | 42 | |
 | `--device` | `cuda` | |
 | `--cpu-threads` | 8 | CPU threads for PyTorch. |
+
+## Output size
+
+*Fork.* With `--height`, the width follows the input's display aspect ratio (its
+sample aspect ratio is applied, so a 720×480 DVD with SAR 32:27 becomes
+1920×1080), rounded to a multiple of 4. Each model has a fixed scale, so the
+input is resized to a half (2× model) or a quarter (4× model) of the output
+first: bicubic, with antialiasing when it shrinks; an input that already has that
+size is left as it is.
+
+| Input → output height | Model (`auto`) | Input resized to |
+|---|---|---|
+| 270 → 1080, 540 → 2160 | 4× | — |
+| 540 → 1080, 1080 → 2160 | 2× | — |
+| 480 → 1080, 720 → 1080, 1080 → 1080 | 2× | 540 lines |
+| 720 → 2160 | 2× | 1080 lines |
+
+Why the 2× model below 4×: [Which model](performance.md#which-model-for-which-enlargement).
+Only the chosen model is loaded, and only its checkpoints have to exist. Two
+lines on stdout tell the result:
+
+```text
+Output size: 1920x1080
+Model: x2, input resized to 960x540
+```
+
+Without `--height`, the sample aspect ratio is ignored, as in the original.
+`h264_nvenc` encodes at most 4096 pixels per side, `hevc_nvenc` and `av1_nvenc`
+8192; larger outputs are an error before the models load.
 
 ## Colors
 
@@ -117,17 +149,20 @@ changes (see [Speed and memory](performance.md)).
 
 `auto` estimates the GPU memory each plan needs from the input size and
 picks the fewest blocks that fit in the GPU memory free before the models
-load, keeping a margin. With an NVENC codec it also reserves the encoder's
+load, keeping 2 GiB free for other programs if there is enough RAM for it (0.8 GiB
+otherwise; see [Speed and memory](performance.md#when-other-programs-use-the-gpu)). With an NVENC codec it also reserves the encoder's
 memory (about 0.75 GiB at 1080p, 2.3 GiB at 4K). The plan is printed:
 
 ```text
-Memory: Wan fully in GPU memory; estimated GPU use 12.9 of 13.8 GiB
-Memory: Wan weights of 30/30 blocks and KV caches of 5 in CPU memory (11.0 GiB pinned); estimated GPU use 13.1 of 13.3 GiB
+Memory: Wan weights of 4/30 blocks in CPU memory (1.2 GiB pinned); estimated GPU use 12.3 of 12.6 GiB
+Memory: Wan weights of 30/30 blocks and KV caches of 8 in CPU memory (12.1 GiB pinned); estimated GPU use 12.0 of 12.1 GiB
 ```
 
 If nothing fits (output larger than about 3840×2160 on 16 GB, or other programs
 using the GPU), or the RAM is too small for the page-locked part, the run
-stops with a `MemoryError` before the models load. Numbers given by hand are
+stops with a `MemoryError` before the models load. So it does on Windows when the
+virtual memory (RAM and page file, in which Windows counts GPU memory too) has too
+little left: about 21 GiB at 1080p and 31 GiB at 4K. Numbers given by hand are
 used as given, with a warning if they may not fit.
 
 ## Progress and cancellation

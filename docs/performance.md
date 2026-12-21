@@ -11,11 +11,11 @@ of 15 frames after the first; "GPU peak" is the whole GPU's memory use as
 
 | Input → output | Codec | Wan in CPU memory | Window | Per frame | GPU peak |
 |---|---|---|---|---|---|
-| 480×270 → 1920×1080 | libx264 | none | 1.05 s | 0.070 s | 14.8 GB |
-| 480×270 → 1920×1080 | hevc_nvenc | none | 1.08 s | 0.072 s | 15.5 GB |
+| 480×270 → 1920×1080 | libx264 | weights of 4 blocks (1.2 GiB) | 1.02 s | 0.068 s | 14.0 GB |
+| 480×270 → 1920×1080 | hevc_nvenc | weights of 6 blocks (1.8 GiB) | 1.04 s | 0.070 s | 14.0 GB |
 | 480×270 → 1920×1080 | ffv1 | weights and KV of all 30 blocks (by hand) | 1.12 s | 0.075 s | 3.4 GB |
-| 960×540 → 3840×2160 | libx264 | weights of 30 blocks, KV of 5 (11.0 GiB) | 4.20 s | 0.28 s | 15.4 GB |
-| 960×540 → 3840×2160 | hevc_nvenc | weights of 30 blocks, KV of 11 (13.3 GiB) | 4.29 s | 0.29 s | 15.4 GB |
+| 960×540 → 3840×2160 | libx264 | weights of 30 blocks, KV of 8 (12.1 GiB) | 3.91 s | 0.26 s | 13.5 GB |
+| 960×540 → 3840×2160 | hevc_nvenc | weights of 30 blocks, KV of 14 (14.4 GiB) | 4.00 s | 0.27 s | 13.3 GB |
 
 The plans are the ones `auto` chose, except where noted. The first window
 takes longer: it has 16 frames, includes warm-up, and on the first run Triton
@@ -36,7 +36,12 @@ With `--model-scale 2` a Wan token still covers 32×32 output pixels and a Flash
 | 1920×1080 → 3840×2160 | all four `int8`, `--window-size 24`, `medium` range | 0.121 s | 14.7 GB |
 
 (80 frames, libx264 unless noted, window medians without the first and the last
-window; the 1080p `default` rows ran twice, alternating. Peaks in GiB.)
+window; the 1080p `default` rows ran twice, alternating. Peaks in GiB, measured
+before `auto` left 2 GiB free, which lowers those above 14 to about 14.)
+
+The 2× model reads an input with 4 times the pixels of the 4× model's, so a slow
+decoder shows: with an FFV1 1080p input (43 ms per frame to decode) 4K output
+with all four `int8` options was about 15% slower than at 4×, with H.264 equal.
 
 What differs from 4×: Wan reads the LR frame itself in 8×8 pixel patches
 instead of a 4× bilinear upsampling of it in 16×16 patches, Flash's third
@@ -46,6 +51,40 @@ of 8. The layout was taken from the checkpoints and agrees with
 Against LightX2V's published sample output (61 frames, same RGB input) the PSNR is
 32.4 dB, what two different seeds (34.4 dB) and the sample's x265 compression
 (35.3 dB) account for.
+
+### Which model for which enlargement
+
+Six 1080p clips (Xiph: pedestrian_area, sunflower, tractor, old_town_cross,
+park_joy, station2; 46 frames) were shrunk, upscaled to 1080 lines with both
+models, and compared with the originals. Means of the six; detail is the mean
+absolute Laplacian relative to the original's (1 = as much), flicker the error of
+the frame-to-frame change (lower is better):
+
+| Enlargement | Model | PSNR | SSIM | Detail | Flicker |
+|---|---|---|---|---|---|
+| 2 (540 → 1080) | 2× | 28.61 | 0.833 | 0.77 | 6.21 |
+| | 4× | 27.98 | 0.781 | 0.56 | 7.18 |
+| 2.25 (480 → 1080) | 2× | 28.36 | 0.818 | 0.68 | 6.50 |
+| | 4× | 27.88 | 0.780 | 0.56 | 7.21 |
+| 3 (360 → 1080) | 2× | 27.97 | 0.802 | 0.65 | 6.83 |
+| | 4× | 27.66 | 0.777 | 0.56 | 7.27 |
+| 4 (270 → 1080) | 2× | 27.50 | 0.784 | 0.62 | 7.27 |
+| | 4× | 27.42 | 0.777 | 0.58 | 7.32 |
+
+With the inputs compressed first (x264, CRF 27) the order is the same with
+smaller differences (at 3: 26.59 / 0.747 / 0.63 / 8.36 against 26.54 / 0.738 /
+0.57 / 8.57). The two take the same time for the same output, so `auto` uses the
+2× model below 4 and the 4× model, on its native scale, from 4 on.
+
+At 4K, against two native 4K clips (old_town_cross, crowd_run; 31 frames), the 2×
+model from 1920×1080 reached 26.55 dB / SSIM 0.723 and the 4× model from
+960×540 25.17 dB / 0.640, with no shift (below 0.06 pixels) and no visible window
+seams (the change at a seam is 0.99–1.04 times the original's).
+
+Plain bicubic resizing has a higher PSNR (36.0 at 2, 32.5 at 3) but much less
+detail (0.41 and 0.25): the models generate detail, which is not pixel for pixel
+the original's. Both models also deepen very dark areas (an input level of 17
+comes out near 3), the original code included.
 
 ## How block streaming works
 
@@ -90,14 +129,43 @@ with tokens per frame = ⌈height / 8⌉ × ⌈width / 8⌉ of the input (bf16; 
 doubles the working memory). It matched measured peaks within 0.05 GiB. The
 plan must fit in the free GPU memory minus
 
-- 0.8 GiB for what the estimate does not see (cuBLAS workspaces, kernels, other
-  programs growing a little; a plan that left 0.5 GB free ran 9% slower),
+- 2 GiB for other programs and what the estimate does not see (cuBLAS
+  workspaces, kernels), or 0.8 GiB if that needs more RAM than there is or does
+  not fit (a plan that left 0.5 GB free ran 9% slower),
 - the allocator's fragmentation: 0.3 × working memory with
   `expandable_segments` (the default), 0.7 × without,
 - NVENC's memory with an NVENC codec: 0.25 GiB + 0.25 GiB per output megapixel.
 
 `auto` looks for the fewest streamed KV caches first and then for the fewest
 streamed blocks (a KV cache can only be streamed with its block's weights).
+
+## When other programs use the GPU
+
+Windows lets programs overcommit GPU memory and pages it between them. With a
+plan that filled the GPU up to 0.8 GiB, a 4K run slowed down badly as soon as
+another program took 1 GiB: now `auto` leaves 2 GiB. A second process computed
+without a pause on a tensor of 10 MB or 1 GiB meanwhile (4K, 2× model, window
+times in seconds):
+
+| Free margin | Options | Alone | 10 MB | 1 GiB |
+|---|---|---|---|---|
+| 0.8 GiB (before) | default, libx264 | 3.9 | 4.0 | 5.3–26 |
+| | all four `int8`, `--window-size 24`, `medium`, libx264 | 2.8 | 2.8 | 11–13 |
+| 2 GiB | default, libx264 | 3.9 | 4.0 | 4.9 |
+| | default, hevc_nvenc | 4.0 | 4.1 | 5.0 |
+| | all four `int8`, `--window-size 24`, `medium`, libx264 | 2.8 | 2.8 | 3.1 |
+| | all four `int8`, `--window-size 24`, `medium`, hevc_nvenc | 2.6 | 2.6 | 3.1 |
+
+The 4× model behaves the same. What remains at 1 GiB is the other program's
+share of the GPU. A program that takes more than about 2 GiB during a run can
+still slow it down; `--wan-offload-blocks 30 --wan-offload-kv 30` then leaves the
+most room (4K: 5.3 GB at the same speed, for 20 GiB of page-locked memory).
+
+Windows also counts GPU memory in its limit for virtual memory (RAM + page file),
+and refuses allocations beyond it with RAM to spare; NVENC then fails to open
+("Cannot allocate memory"). The run checks for that before loading the models.
+Page-locked buffers are now registered at their exact size: PyTorch's
+`pin_memory=True` rounds each up to a power of two, about 6 GiB more at 4K.
 
 ## Where the time goes
 

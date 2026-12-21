@@ -2,7 +2,7 @@
 # input_size(), color-managed decoding and encoding (color.py), the output codec
 # choice (encoding.py), .mp4 / .mov / .mkv output, encoding on a background thread,
 # decoding ahead on a background thread into pinned memory, and asynchronous
-# GPU -> CPU copies of output frames.
+# GPU -> CPU copies of output frames. 2026-12-21: input_pixel_aspect().
 """Incremental RGB input and atomic video output, with rational frame rates."""
 
 from __future__ import annotations
@@ -68,6 +68,15 @@ def input_size(path):
     with av.open(str(path)) as container:
         context = _video_stream(container).codec_context
         return context.height, context.width
+
+
+def input_pixel_aspect(path):
+    """A pixel's width / height (the sample aspect ratio); 1 if not given."""
+    path = Path(path)
+    if _is_image_input(path):
+        return Fraction(1)
+    with av.open(str(path)) as container:
+        return Fraction(_video_stream(container).sample_aspect_ratio or 1)
 
 
 class FrameCount:

@@ -16,12 +16,31 @@ weights, and the frame the block adds is copied back out after it runs.
 
 from __future__ import annotations
 
+import ctypes
+import math
 import os
+import weakref
 from dataclasses import dataclass
 
 import torch
 
 _ALIGN = 256  # bytes; each tensor in a packed block starts at a multiple
+
+
+def pinned_empty(shape, dtype=torch.uint8):
+    """An uninitialized page-locked CPU tensor of exactly this size.
+
+    pin_memory=True rounds every allocation up to a power of two: 0.5 GiB for
+    a block of 0.305, 6 GiB too much for all of Wan's weights.
+    """
+    tensor = torch.empty(shape, dtype=dtype)
+    size = math.prod(tensor.shape) * tensor.element_size()
+    address, runtime = tensor.data_ptr(), torch.cuda.cudart()
+    if int(runtime.cudaHostRegister(address, size, 0)) != 0:
+        return torch.empty(shape, dtype=dtype, pin_memory=True)
+    # Unlock the pages before the memory itself is freed.
+    weakref.finalize(tensor.untyped_storage(), runtime.cudaHostUnregister, address)
+    return tensor
 
 
 def _cache_argument(args, kwargs):
@@ -62,7 +81,7 @@ class BlockStreamer:
                 size = tensor.numel() * tensor.element_size()
                 layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
                 offset += -(-size // _ALIGN) * _ALIGN
-            flat = torch.empty(offset, dtype=torch.uint8, pin_memory=True)
+            flat = pinned_empty(offset)
             for tensor, start, size, _, _ in layout:
                 flat[start : start + size].copy_(tensor.data.reshape(-1).view(torch.uint8))
             self.layouts[index], self.host[index] = layout, flat
@@ -161,7 +180,7 @@ class BlockStreamer:
         storage = cache._storage
         host = self.kv_host.get(index)
         if host is None or any(h.shape != s.shape or h.dtype != s.dtype for h, s in zip(host, storage)):
-            host = tuple(torch.empty(s.shape, dtype=s.dtype, pin_memory=True) for s in storage)
+            host = tuple(pinned_empty(s.shape, s.dtype) for s in storage)
             self.kv_host[index] = host
         if self.kv_slots is None or self.kv_slots[0][0].shape != storage[0].shape:
             self.kv_slots = [
@@ -207,6 +226,13 @@ FRAGMENTATION_EXPANDABLE = 0.3
 # Kept free besides that: cuBLAS workspaces, loaded kernels, other programs
 # growing a little. A plan that left 0.5 GB of the card free ran 9% slower.
 MARGIN = 0.8 * GIB
+# Kept free instead when there is enough RAM for it. Windows lets programs
+# overcommit GPU memory and pages it between them: with MARGIN, a program that
+# took 1 GiB during a 4K run made the windows 6 times slower (4 -> 26 s).
+# Streaming more KV caches takes no measurable time, so the room is free.
+ROOMY_MARGIN = 2.0 * GIB
+# CPU memory besides pinned memory: Python and CUDA (1.6 GiB), frames, encoder.
+PROCESS_MEMORY = 6 * GIB
 
 
 def expandable_segments():
@@ -225,6 +251,27 @@ def nvenc_bytes(out_height, out_width):
     """GPU memory of an NVENC session at this output size (with lookahead and
     two passes): measured 0.65 GiB at 1080p and 2.0 GiB at 4K, plus slack."""
     return int((0.25 + 0.25 * out_height * out_width / 1e6) * GIB)
+
+
+def available_commit():
+    """Bytes that can still be committed on Windows; None elsewhere.
+
+    Windows refuses allocations beyond RAM + page file, and counts GPU memory
+    in that, so a run can fail there with RAM and GPU memory to spare.
+    """
+    if os.name != "nt":
+        return None
+    names = ("total", "available", "total_commit", "commit", "virtual", "free_virtual", "extended")
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong) for name in names
+        ]
+
+    status = Status(length=ctypes.sizeof(Status))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status.commit
 
 
 @dataclass(frozen=True)
@@ -251,6 +298,7 @@ class OffloadPlan:
 def plan_offload(
     *, height, width, blocks, block_bytes, other_bytes, kv_block_bytes, dtype_bytes,
     free_bytes, reserve_bytes=0, streamed_blocks=None, streamed_kv=None, stride=8,
+    margin=MARGIN,
 ):
     """The least streaming that fits: as few KV caches as possible (their
     new frames are copied back out), and for that as few blocks' weights.
@@ -258,13 +306,14 @@ def plan_offload(
     ``other_bytes``: everything resident besides the blocks (rest of Wan,
     Flash); ``reserve_bytes``: memory something else will take (NVENC).
     ``streamed_blocks`` / ``streamed_kv`` fix a count instead of choosing it.
-    ``stride``: LR pixels per Wan token (32 / scale).
+    ``stride``: LR pixels per Wan token (32 / scale). ``margin``: GPU memory to
+    leave free.
     Raises MemoryError when nothing allowed fits.
     """
     tokens = wan_tokens_per_frame(height, width, stride)
     working = int((WORKING_BASE + WORKING_PER_TOKEN * tokens) * dtype_bytes / 2)
     fragmentation = FRAGMENTATION_EXPANDABLE if expandable_segments() else FRAGMENTATION
-    budget = int(free_bytes - MARGIN - fragmentation * working - reserve_bytes)
+    budget = int(free_bytes - margin - fragmentation * working - reserve_bytes)
     fixed = other_bytes + working
 
     def peak(streamed, kv):
@@ -287,6 +336,6 @@ def plan_offload(
     raise MemoryError(
         f"A {width}x{height} input needs about {peak(blocks, blocks) / GIB:.1f} GiB of GPU memory "
         f"even with all of Wan in CPU memory; {budget / GIB:.1f} GiB is available "
-        f"({free_bytes / GIB:.1f} GiB free, minus {(MARGIN + fragmentation * working) / GIB:.1f} GiB margin"
+        f"({free_bytes / GIB:.1f} GiB free, minus {(margin + fragmentation * working) / GIB:.1f} GiB margin"
         f"{f' and {reserve_bytes / GIB:.1f} GiB for NVENC' if reserve_bytes else ''})."
     )

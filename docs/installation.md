@@ -8,15 +8,16 @@
   both; this fork has not been run on Linux.
 - NVIDIA GPU with CUDA and a driver that supports CUDA 13.2 (`nvidia-smi`
   shows "CUDA Version" 13.2 or higher).
-  - 1080p output (from 480×270) keeps both models on a 16 GB GPU, as in the
-    original.
-  - 4K output (from 960×540) fits in 16 GB by keeping parts of Wan in CPU
+  - 1080p output keeps both models on a 16 GB GPU, except a few of Wan's
+    blocks to leave 2 GiB for other programs.
+  - 4K output fits in 16 GB by keeping parts of Wan in CPU
     memory (see [Memory planning](usage.md#memory-planning)). Smaller GPUs
     work the same way, down to about 4 GB of free memory at 1080p.
 - RAM: 16 GB is enough for 1080p (the process peaks at 10 GiB while the
-  models load). For 4K, 32 GB or more: up to 14 GiB of page-locked memory
+  models load). For 4K, 32 GB or more: up to 15 GiB of page-locked memory
   while processing, and while the models load also the whole Wan checkpoint
-  (9.7 GiB) plus 2 GiB.
+  (9.7 GiB) plus 2 GiB. On Windows, also free virtual memory (RAM + page
+  file): about 21 GiB for 1080p and 31 GiB for 4K.
 - Python 3.11–3.13 and [uv](https://docs.astral.sh/uv/).
 
 ## Install with uv
@@ -62,9 +63,9 @@ uvx hf download kopper/RelayVSR flash.safetensors wan.safetensors --local-dir we
 `weights/flash.safetensors` next to itself; `--wan-checkpoint` and
 `--flash-checkpoint` override them.
 
-For `--model-scale 2`, also download the
+For outputs below 4× the input (`--height`, or `--model-scale 2`), also download the
 [2× checkpoints](https://huggingface.co/lightx2v/RelayVSR_X2) (about 10 GB;
-trained by LightX2V, not by the RelayVSR authors), which are used as
+trained by LightX2V, not by the RelayVSR authors; Apache License 2.0), which are used as
 `weights/wan_x2.safetensors` and `weights/flash_x2.safetensors`:
 
 ```bash

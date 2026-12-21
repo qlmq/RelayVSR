@@ -1,5 +1,5 @@
-# Added in this fork (2026-12-20). Licensed under the Apache License, Version 2.0,
-# like the rest of RelayVSR (see LICENSE).
+# Added in this fork (2026-12-20; check_size() 2026-12-21). Licensed under the Apache
+# License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
 The option names and the non-x264 defaults follow FlashVSR+ (``--video-codec``,
@@ -194,6 +194,15 @@ class VideoEncoder:
             raise ValueError(
                 f"--video-pix-fmt {self.pixel_format} is not for {self.codec}; "
                 f"choose {' / '.join(spec.pixel_formats)}."
+            )
+
+    def check_size(self, height, width):
+        """Raise for an output size the encoder cannot open (found out only
+        after the first window otherwise)."""
+        limit = {"h264_nvenc": 4096, "hevc_nvenc": 8192, "av1_nvenc": 8192}.get(self.codec)
+        if limit is not None and max(height, width) > limit:
+            raise ValueError(
+                f"{self.codec} encodes at most {limit} pixels per side; the output is {width}x{height}."
             )
 
     def options(self):

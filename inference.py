@@ -12,14 +12,14 @@
 # --wan-attention int8 and --flash-attention-range; Flash's frames replayed as a CUDA
 # graph with INT8 attention; the 2x model (--model-scale 2); --height,
 # which chooses the model and resizes the input for it; SVT-AV1 in the memory check.
+# 2026-12-22: PyTorch and the models are imported after the arguments are checked and
+# the cancel watch has started; the encoder table, the writer and the progress lines
+# are the same files as ReCaVSR's.
 """Run with `python inference.py` after installing the project environment."""
 
-import _thread
 import argparse
-import json
 import os
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -31,40 +31,18 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # will not; keep fusing so the output does not change with the Triton version.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
-import psutil  # noqa: E402
-import torch  # noqa: E402
-
-from refvsr_inference.checkpoints import (  # noqa: E402
-    check_pair,
-    flash_scale,
-    load_checkpoints,
-    wan_memory_profile,
-    wan_scale,
-)
+# Only what checking the arguments needs. PyTorch and the models take about 6 s to
+# import: main imports them after the cancel watch has started, so that --help, a
+# wrong argument and a cancel right after the start are quick.
 from refvsr_inference.color import RGB48_WHITE, probe_colors  # noqa: E402
 from refvsr_inference.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
-from refvsr_inference.media import (  # noqa: E402
-    FrameCount,
-    VideoWriter,
-    input_fps,
-    input_pixel_aspect,
-    input_size,
-    iter_frames,
+from refvsr_inference.progress import (  # noqa: E402
+    CANCELED_EXIT_CODE,
+    PROGRESS_PREFIX,
+    emit_progress,
+    print_line,
+    run,
 )
-from refvsr_inference.models.flash._frame_graph import FrameGraph  # noqa: E402
-from refvsr_inference.models.flash.model import FlashVSRConditionNet  # noqa: E402
-from refvsr_inference.models.wan.sampling import WanVSRPipeline  # noqa: E402
-from refvsr_inference.runtime.offload import (  # noqa: E402
-    GIB,
-    MARGIN,
-    PROCESS_MEMORY,
-    ROOMY_MARGIN,
-    available_commit,
-    nvenc_bytes,
-    plan_offload,
-    wan_tokens_per_frame,
-)
-from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame  # noqa: E402
 from refvsr_inference.sizing import SIZE_MULTIPLE, choose_model_scale, size_for_height  # noqa: E402
 
 
@@ -77,7 +55,7 @@ def parse_args():
     )
     parser.add_argument(
         "--output", type=Path, required=True,
-        help="Output video: .mp4, .mov or .mkv (ffv1: .mkv only; AV1: not .mov)",
+        help="Output video: .mp4, .mov or .mkv (ffv1: .mkv or .mp4; AV1: not .mov)",
     )
     parser.add_argument(
         "--height", type=output_height,
@@ -161,50 +139,8 @@ def parse_args():
 
 
 WEIGHTS = Path(__file__).resolve().parent / "weights"
-PROGRESS_PREFIX = "@@progress "
-# Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
-CANCELED_EXIT_CODE = 130
 # --flash-attention-range: tokens per side in the (keyframes, video frames).
 FLASH_ATTENTION_WINDOWS = {"full": (48, 24), "medium": (24, 16), "narrow": (16, 16)}
-
-
-def watch_cancel():
-    """With --progress-json: a "cancel" line on stdin stops the run like Ctrl+C.
-
-    The KeyboardInterrupt is raised in the main thread once it is back in
-    Python (at most one frame later), so the writer removes its temporary file.
-    Anything started as a child process must not inherit this stdin: a child
-    polling it for key presses can block on this thread's read.
-    """
-    if sys.stdin is None:
-        return
-
-    def watch():
-        try:
-            for line in sys.stdin:
-                if line.strip() == "cancel":
-                    _thread.interrupt_main()
-                    return
-        except (OSError, ValueError):
-            pass
-
-    threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
-
-
-def emit_progress(enabled, event, **fields):
-    """Print one '@@progress {json}' line (with --progress-json).
-
-    A single write with the newline, so no other output lands inside the line.
-    """
-    if enabled:
-        line = json.dumps({"event": event, **fields}, ensure_ascii=False)
-        sys.stdout.write(PROGRESS_PREFIX + line + "\n")
-        sys.stdout.flush()
-
-
-def print_line(text):
-    sys.stdout.write(text + "\n")
-    sys.stdout.flush()
 
 
 def offload_count(value):
@@ -235,6 +171,8 @@ def choose_model(args, input_height):
     Checkpoints given by hand decide it, then --model-scale; auto takes the 4x
     model without --height and what sizing.choose_model_scale says with it.
     """
+    from refvsr_inference.checkpoints import check_pair, flash_scale, wan_scale
+
     given = [
         (path, read)
         for path, read in ((args.wan_checkpoint, wan_scale), (args.flash_checkpoint, flash_scale))
@@ -270,6 +208,23 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     """(Wan blocks streamed from CPU memory, of those with their KV cache),
     chosen from the size the models see (``lr_size``; ``size`` is the input's)
     and the free GPU memory unless given."""
+    import psutil
+    import torch
+
+    from refvsr_inference.checkpoints import wan_memory_profile
+    from refvsr_inference.models.flash._frame_graph import FrameGraph
+    from refvsr_inference.models.flash.model import FlashVSRConditionNet
+    from refvsr_inference.runtime.offload import (
+        GIB,
+        MARGIN,
+        PROCESS_MEMORY,
+        ROOMY_MARGIN,
+        available_commit,
+        nvenc_bytes,
+        plan_offload,
+        wan_tokens_per_frame,
+    )
+
     given_blocks, given_kv = (
         None if value == "auto" else value for value in (args.wan_offload_blocks, args.wan_offload_kv)
     )
@@ -307,7 +262,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         stride=stride,
     )
     available = psutil.virtual_memory().available
-    encoding = encoder.memory_bytes(scale * height, scale * width)
+    encoding = encoder.cpu_memory(scale * height, scale * width)
 
     def ram_needed(plan):
         # Loading holds the whole checkpoint in RAM while the streamed part is
@@ -347,8 +302,22 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     return plan.streamed_blocks, plan.streamed_kv
 
 
-@torch.no_grad()
 def main(args):
+    import torch
+
+    from refvsr_inference.checkpoints import load_checkpoints
+    from refvsr_inference.media import (
+        FrameCount,
+        input_fps,
+        input_pixel_aspect,
+        input_size,
+        iter_frames,
+    )
+    from refvsr_inference.models.wan.sampling import WanVSRPipeline
+    from refvsr_inference.runtime.streaming import CollaborativeFrameStream, InputFrame
+    from refvsr_inference.writer import VideoWriter
+
+    torch.set_grad_enabled(False)  # inference only, for the rest of the process
     if args.window_size < 2 or args.cpu_threads < 1:
         raise ValueError("Require window-size >= 2 and cpu-threads >= 1.")
     encoder = VideoEncoder.from_args(args)
@@ -364,7 +333,7 @@ def main(args):
     if args.height is not None:
         height, width = size_for_height(args.height, *size, input_pixel_aspect(args.input))
         lr_size = height // scale, width // scale
-    encoder.check_size(scale * lr_size[0], scale * lr_size[1])
+    encoder = encoder.for_size(scale * lr_size[0], scale * lr_size[1])
     print_line(f"Output size: {scale * lr_size[1]}x{scale * lr_size[0]}")
     resized = "" if lr_size == size else f", input resized to {lr_size[1]}x{lr_size[0]}"
     print_line(f"Model: x{scale}{resized}")
@@ -455,7 +424,7 @@ def main(args):
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
     try:
-        with VideoWriter(args.output, fps, encoder) as writer:
+        with VideoWriter(args.output, fps, encoder, prefix=".refvsr-") as writer:
             emit_progress(emit, "temporary", path=str(writer.temporary))
             window, window_frames, window_started = 0, 0, time.perf_counter()
             for result in stream.frames(packets):
@@ -492,6 +461,7 @@ def main(args):
                     seconds=round(seconds, 3), total_frames=total, total_exact=exact,
                 )
                 window, window_frames, window_started = window + 1, 0, now
+            writer.finish(overwrite=args.overwrite)
     finally:
         packets.close()
         frames.close()
@@ -509,11 +479,4 @@ def main(args):
 
 if __name__ == "__main__":
     args = parse_args()
-    if args.progress_json:
-        watch_cancel()
-    try:
-        main(args)
-    except KeyboardInterrupt:
-        sys.stderr.write("\nCanceled\n")
-        sys.stderr.flush()
-        raise SystemExit(CANCELED_EXIT_CODE)
+    run(main, args, args.progress_json)

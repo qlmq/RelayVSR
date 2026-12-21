@@ -153,7 +153,7 @@ Adds machine-readable lines `@@progress {json}`:
 | `start` | before the models load | `input`, `output`, `total_frames`, `total_exact` |
 | `temporary` | the temporary output is created | `path` |
 | `chunk` | after each window | `index`, `frames`, `produced`, `seconds`, `total_frames`, `total_exact` |
-| `done` | at the end | `frames`, `fps`, `output`, `inference_seconds`, `vram_peak_gib`, `vram_reserved_peak_gib` |
+| `done` | at the end | `frames`, `fps` (processing speed: `frames` / `inference_seconds`, without loading the models), `output`, `inference_seconds`, `vram_peak_gib`, `vram_reserved_peak_gib` |
 
 With `--progress-json`, a line `cancel` on stdin stops the run like Ctrl+C,
 within about a second. Keeping stdin open does not delay a normal exit.

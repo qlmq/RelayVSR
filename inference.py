@@ -378,7 +378,7 @@ def main(args):
         extra["vram_peak_gib"] = round(torch.cuda.max_memory_allocated(device) / 1024**3, 2)
         extra["vram_reserved_peak_gib"] = round(torch.cuda.max_memory_reserved(device) / 1024**3, 2)
     emit_progress(
-        emit, "done", frames=writer.frames, fps=float(fps), output=str(args.output),
+        emit, "done", frames=writer.frames, fps=round(writer.frames / seconds, 4), output=str(args.output),
         inference_seconds=round(seconds, 3), **extra,
     )
     print_line(f"Saved {writer.frames} frames to {args.output} ({seconds:.2f}s)")

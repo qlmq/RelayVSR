@@ -2,7 +2,8 @@
 # Modified for RelayVSR: streaming inference, sparse conditioning, and spatial attention.
 # Modified in this fork (2026-12-20): streaming conditioning keeps a token axis of 1
 # and is broadcast, instead of being expanded to every token (same values, less memory).
-# 2026-12-21: fused rotary embedding kernel for CUDA inference (same values).
+# 2026-12-21: fused rotary embedding, modulation and gated residual kernels for CUDA
+# inference (same values), and with INT8 linear layers fused LayerNorms.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -625,6 +626,8 @@ class WanRotaryPosEmbed(nn.Module):
 
 @maybe_allow_in_graph
 class WanTransformerBlock(nn.Module):
+    int8_linear = False  # set by _int8_linear.quantize_block
+
     def __init__(
         self,
         dim: int,
@@ -666,6 +669,39 @@ class WanTransformerBlock(nn.Module):
 
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
 
+    def _normalize(self, norm, hidden_states, scale=None, shift=None):
+        """norm(hidden_states), modulated if given, in hidden_states' dtype;
+        with INT8 linear layers quantized for them in the same kernel."""
+        if (
+            self.int8_linear
+            and isinstance(norm, nn.LayerNorm)
+            and hidden_states.shape[0] == 1
+            and (scale is None or scale.shape[1] == 1)
+        ):
+            from ._int8_linear import quantize_layer_norm
+
+            if scale is None:
+                factor, add = norm.weight.float(), norm.bias.float()
+            else:
+                factor, add = (1 + scale).reshape(-1), shift.reshape(-1).contiguous()
+            return quantize_layer_norm(hidden_states, norm.eps, factor, add)
+        normed = norm(hidden_states.float())
+        if scale is None:
+            return normed.type_as(hidden_states)
+        if normed.is_cuda:
+            from ._modulation_triton import modulate
+
+            return modulate(normed, scale, shift, hidden_states.dtype)
+        return (normed * (1 + scale) + shift).type_as(hidden_states)
+
+    @staticmethod
+    def _add_gated(hidden_states, output, gate):
+        if hidden_states.is_cuda:
+            from ._modulation_triton import add_gated
+
+            return add_gated(hidden_states, output, gate)
+        return (hidden_states.float() + output.float() * gate).type_as(hidden_states)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -700,9 +736,7 @@ class WanTransformerBlock(nn.Module):
         c_gate_msa = c_gate_msa.squeeze(2)
 
         # 1. Self-attention
-        norm_hidden_states = (
-            self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa
-        ).type_as(hidden_states)
+        norm_hidden_states = self._normalize(self.norm1, hidden_states, scale_msa, shift_msa)
         attn_output = self.attn1(
             norm_hidden_states,
             None,
@@ -711,10 +745,10 @@ class WanTransformerBlock(nn.Module):
             block_mask,
             self_attn_cache=self_attn_cache,
         )
-        hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+        hidden_states = self._add_gated(hidden_states, attn_output, gate_msa)
 
         # 2. Cross-attention
-        norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
+        norm_hidden_states = self._normalize(self.norm2, hidden_states)
         attn_output = self.attn2(
             norm_hidden_states,
             encoder_hidden_states,
@@ -725,13 +759,11 @@ class WanTransformerBlock(nn.Module):
         hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = (
-            self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa
-        ).type_as(hidden_states)
-        ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(
-            hidden_states
+        norm_hidden_states = self._normalize(
+            self.norm3, hidden_states, c_scale_msa, c_shift_msa
         )
+        ff_output = self.ffn(norm_hidden_states)
+        hidden_states = self._add_gated(hidden_states, ff_output, c_gate_msa)
 
         return hidden_states
 

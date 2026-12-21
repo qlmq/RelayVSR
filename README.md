@@ -37,7 +37,7 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   1080p and 18% at 4K, with bit-identical output.
 - **Optional INT8:** `--flash-attention int8`, `--wan-linear int8` and
   `--flash-linear int8` run Flash's local attention and the linear layers of
-  both models on INT8 tensor cores: windows 37% faster at 1080p and 39% at 4K
+  both models on INT8 tensor cores: windows about 35% faster at 1080p and 42% at 4K
   together, and Wan's weights take half the memory, while the output changes
   slightly (about 48 dB PSNR against the default).
 - **Correct colors:** the input is converted with its own YUV matrix, range and

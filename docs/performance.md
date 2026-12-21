@@ -106,7 +106,9 @@ continue the table above; 3 rounds at 1080p, 2 at 4K):
 | Before, all three `int8` options | 0.635 s | 2.44 s |
 | + fused RoPE kernel (Wan), all three `int8` options | 0.591 s (−7%) | 2.24 s (−8%) |
 
-Together that is about −19% at 1080p and −18% at 4K.
+Together that is about −19% at 1080p and −18% at 4K. Fusing the modulation and
+gated residuals of Wan's blocks afterwards changed little here (1080p: none,
+4K: 3.68 → 3.65 s), but more with `int8` (see below).
 
 - **Input decoded ahead:** a thread decodes up to 8 frames ahead into
   page-locked memory, so the GPU does not wait for the next frame (about 7 ms
@@ -132,6 +134,9 @@ Together that is about −19% at 1080p and −18% at 4K.
   the queries and the keys of all cached frames in every block. Its tables are
   FP32, so products and sums stay FP32 and only the result is rounded; the
   tables are read once for all 24 heads (7–8× faster for the keys of 4 frames).
+- **Fused modulation and gated residuals (Wan):** `normed × (1 + scale) + shift`
+  and `hidden + output × gate` are one kernel each instead of 3 to 5 that write
+  FP32 intermediates, with the same rounding.
 - Changing the attention kernel's `num_warps` / `num_stages` also gives
   identical output, but the current setting (4 / 2) was already the fastest.
 
@@ -188,6 +193,8 @@ transformer blocks, which take about a quarter of a window at 1080p and 4K:
   quantization included.
 - Self-attention's Q, K and V, and cross-attention's K and V, are fused into
   one product each, so their input is quantized once.
+- The LayerNorm and its modulation (shift and scale) before each layer are
+  applied in the kernel that quantizes the result.
 - The blocks' weights take 4.6 instead of 9.2 GiB. Streamed blocks pack their
   INT8 weights, FP32 scales and BF16 parameters into one page-locked buffer.
 
@@ -231,8 +238,9 @@ The per-window condition encoding keeps BF16 projections for the condition
 keys and values. The INT8 weights take about 30 MB.
 
 Interleaved runs (80 frames, window medians over 3 rounds, libx264), before
-Wan's RoPE was fused; with it, the default takes 0.932 s and 3.68 s and all
-three `int8` options 0.591 s (−37%) and 2.24 s (−39%):
+Wan's RoPE, LayerNorms and modulation were fused. With those, the default takes
+0.93 s and 3.65 s and all three `int8` options 0.59–0.62 s (−34 to −37%; 1080p
+times vary by about 5% between sessions) and 2.13 s (−42%):
 
 | Output | Default | `--flash-linear int8` | `--flash-attention int8 --wan-linear int8` | all three `int8` |
 |---|---|---|---|---|

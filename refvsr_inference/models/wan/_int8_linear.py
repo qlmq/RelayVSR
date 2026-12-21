@@ -1,5 +1,5 @@
 # Added in this fork (2026-12-21; Flash's layers and fused RMSNorm, SwiGLU and
-# residual 2026-12-21). Licensed under the Apache License, Version 2.0, like the
+# residual, Wan's fused LayerNorm and modulation 2026-12-21). Licensed under the Apache License, Version 2.0, like the
 # rest of RelayVSR (see LICENSE).
 """INT8 linear layers (``--wan-linear int8``, ``--flash-linear int8``).
 
@@ -7,7 +7,7 @@ Weights are quantized once per output channel and activations per token
 (row), both symmetric to [-127, 127]; the matrix product accumulates in
 INT32, which GeForce Ada GPUs run at twice the rate of BF16 with an FP32
 accumulator. One Triton kernel quantizes the activations (optionally after
-an RMSNorm, or from SwiGLU's gate and up halves), another multiplies and
+an RMSNorm or a modulated LayerNorm, or from SwiGLU's gate and up halves), another multiplies and
 applies the two scales and the bias (and GELU, or a residual to add) before
 writing BF16, so no INT32 product reaches memory.
 
@@ -18,6 +18,8 @@ Flash (models.flash.model) builds its own from Int8Linear and quantize.
 """
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import torch
 import triton
@@ -38,8 +40,9 @@ def _config(depth):
 
 @triton.jit
 def _quantize(
-    X, Q, S, NORM, M, K, x_row_stride, x_head_stride, eps,
-    HEAD_DIM: tl.constexpr, HAS_NORM: tl.constexpr, SWIGLU: tl.constexpr,
+    X, Q, S, NORM, ADD, M, K, x_row_stride, x_head_stride, eps,
+    HEAD_DIM: tl.constexpr, HAS_NORM: tl.constexpr, LAYER_NORM: tl.constexpr,
+    SWIGLU: tl.constexpr,
     ROWS: tl.constexpr, BK: tl.constexpr,
 ):
     """Q[m] = round(x[m] / s[m]), s[m] = max|x[m]| / 127, ROWS rows at a time.
@@ -47,6 +50,7 @@ def _quantize(
     Column c of row m is read at m * x_row_stride + (c // HEAD_DIM) *
     x_head_stride + c % HEAD_DIM (heads of an attention output in place).
     SWIGLU: x = silu(X[:, :K]) * X[:, K:]. HAS_NORM: x = RMSNorm(x) * NORM.
+    LAYER_NORM: x = LayerNorm(x) * NORM + ADD.
     """
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     columns = tl.arange(0, BK)
@@ -64,6 +68,12 @@ def _quantize(
         rms = tl.rsqrt(tl.sum(x * x, axis=1) / K + eps)
         weight = tl.load(NORM + columns, mask=columns < K, other=0.0).to(tl.float32)
         x = x * rms[:, None] * weight[None, :]
+    if LAYER_NORM:
+        x = tl.where(mask, x - (tl.sum(x, axis=1) / K)[:, None], 0.0)
+        inverse = tl.rsqrt(tl.sum(x * x, axis=1) / K + eps)
+        factor = tl.load(NORM + columns, mask=columns < K, other=0.0)
+        add = tl.load(ADD + columns, mask=columns < K, other=0.0)
+        x = x * inverse[:, None] * factor[None, :] + add[None, :]
     scale = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12) / 127.0
     y = x * (1.0 / scale)[:, None]
     y = tl.where(y >= 0, tl.floor(y + 0.5), tl.ceil(y - 0.5))  # half away from zero
@@ -115,13 +125,29 @@ def _matmul(
     tl.store(C + offsets, y.to(C.dtype.element_ty), mask=row_valid[:, None])
 
 
-def quantize(tensor, *, norm=None, swiglu=False):
+class Quantized(NamedTuple):
+    """An already quantized input that Int8Linear takes in place of a tensor."""
+
+    values: torch.Tensor
+    scales: torch.Tensor
+    shape: torch.Size  # of the tensor it stands for
+    dtype: torch.dtype
+
+
+def quantize_layer_norm(tensor, eps, factor, add):
+    """quantize(LayerNorm(tensor) * factor + add) for [1, T, K] and FP32 [K]."""
+    values, scales = quantize(tensor, layer_norm=(eps, factor, add))
+    return Quantized(values, scales, tensor.shape, tensor.dtype)
+
+
+def quantize(tensor, *, norm=None, layer_norm=None, swiglu=False):
     """(INT8 [rows, K], FP32 scales [rows]) of a CUDA tensor.
 
     tensor: [..., K] with a contiguous last dimension; or with ``swiglu``
     [..., 2K], quantizing silu(first half) * second half; or an attention
     output [B, H, T, D] (B = 1), read in place as rows [T, H * D].
-    norm: an nn.RMSNorm over K applied first.
+    norm: an nn.RMSNorm over K applied first; layer_norm: (eps, factor, add)
+    of a LayerNorm over K, with contiguous FP32 factor and add [K].
     """
     if tensor.dim() == 4:  # [1, H, T, D]
         if tensor.shape[0] != 1 or tensor.stride(3) != 1:
@@ -142,14 +168,18 @@ def quantize(tensor, *, norm=None, swiglu=False):
     if count:
         width = triton.next_power_of_2(depth)
         per_program = max(1, 8192 // width)
-        eps = 0.0
+        eps, factor, add = 0.0, scales, scales
+        if layer_norm is not None:
+            eps, factor, add = layer_norm
         if norm is not None:
+            factor = norm.weight
             eps = norm.eps if norm.eps is not None else torch.finfo(tensor.dtype).eps
         with torch.cuda.device(rows.device):
             _quantize[(triton.cdiv(count, per_program),)](
-                rows, quantized, scales, norm.weight if norm is not None else scales,
+                rows, quantized, scales, factor, add,
                 count, depth, row_stride, head_stride, eps,
-                HEAD_DIM=head_dim, HAS_NORM=norm is not None, SWIGLU=swiglu,
+                HEAD_DIM=head_dim, HAS_NORM=norm is not None,
+                LAYER_NORM=layer_norm is not None, SWIGLU=swiglu,
                 ROWS=per_program, BK=width, num_warps=8 if per_program * width >= 8192 else 4,
             )
     return quantized, scales
@@ -174,7 +204,10 @@ class Int8Linear(torch.nn.Module):
         self.in_features, self.out_features, self.gelu = in_features, out_features, gelu
 
     def forward(self, hidden_states):
-        quantized, scales = quantize(hidden_states)
+        if isinstance(hidden_states, Quantized):
+            quantized, scales = hidden_states.values, hidden_states.scales
+        else:
+            quantized, scales = quantize(hidden_states)
         output = self.multiply(quantized, scales, dtype=hidden_states.dtype)
         return output.view(*hidden_states.shape[:-1], self.out_features)
 
@@ -234,6 +267,7 @@ def quantize_block(block):
         raise ValueError("Expected Wan's tanh-approximated GELU.")
     feed_forward[0] = fused(feed_forward[0].proj, gelu=True)
     feed_forward[2] = fused(feed_forward[2])
+    block.int8_linear = True
     return block
 
 

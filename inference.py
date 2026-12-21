@@ -8,8 +8,9 @@
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
-# 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8 and
-# --wan-attention int8; Flash's frames replayed as a CUDA graph with INT8 attention.
+# 2026-12-21: --flash-attention int8, --wan-linear int8, --flash-linear int8,
+# --wan-attention int8 and --flash-attention-range; Flash's frames replayed as a CUDA
+# graph with INT8 attention.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -90,6 +91,13 @@ def parse_args():
         "slightly, and the GPU keeps INT8/FP16 copies of each window's condition KV)",
     )
     parser.add_argument(
+        "--flash-attention-range", choices=list(FLASH_ATTENTION_WINDOWS), default="full",
+        help="Area of Flash's local attention around each token: full (default, as trained: "
+        "48x48 tokens in the keyframes, 24x24 in the video frames), medium (24x24 and 16x16) "
+        "or narrow (16x16 in both). Smaller is faster and changes the output slightly; narrow "
+        "softens very fast motion",
+    )
+    parser.add_argument(
         "--wan-linear", choices=["bf16", "int8"], default="bf16",
         help="Linear layers in Wan's transformer blocks: bf16 (default, the original output) "
         "or int8 (INT8 weights and activations on CUDA: faster keyframes, the output changes "
@@ -119,6 +127,8 @@ def parse_args():
 PROGRESS_PREFIX = "@@progress "
 # Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
 CANCELED_EXIT_CODE = 130
+# --flash-attention-range: tokens per side in the (keyframes, video frames).
+FLASH_ATTENTION_WINDOWS = {"full": (48, 24), "medium": (24, 16), "narrow": (16, 16)}
 
 
 def watch_cancel():
@@ -276,6 +286,9 @@ def main(args):
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
         wan_linear=args.wan_linear,
     )
+    if args.flash_attention_range != "full":
+        condition, video = FLASH_ATTENTION_WINDOWS[args.flash_attention_range]
+        flash.use_attention_windows(condition=condition, video=video)
     if args.flash_attention == "int8":
         flash.use_int8_attention()
     if args.flash_linear == "int8":

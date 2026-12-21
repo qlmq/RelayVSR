@@ -313,6 +313,50 @@ rounds for libx264 and 2 for NVENC):
 At 1440p output the window time did not change (0.89 s, one run). The GPU peak
 rises by about 0.1 GB, which `auto` takes into account.
 
+## Smaller attention range in Flash
+
+Flash's local attention is the largest part of the GPU time (45–49% of the
+kernels with all four `int8` options). `--flash-attention-range` lowers the
+number of keys per query from the trained windows:
+
+| | Keyframes | Video frames | Attention kernel (INT8, 1080p / 4K) |
+|---|---|---|---|
+| `full` | 48×48 | 24×24 | 1.45 / 5.3 ms |
+| `medium` | 24×24 | 16×16 | 0.80 / 2.8 ms |
+| `narrow` | 16×16 | 16×16 | 0.49 / 1.7 ms |
+
+The kernel reads the columns each window needs, rounded up to a power of two;
+with the trained windows that is the same as before (bit-identical).
+
+Interleaved runs (80 frames, window medians, 3 rounds for libx264 at 1080p, 2
+for NVENC and 4K, 1 for `bf16`):
+
+| Output | Options | `full` | `medium` | `narrow` |
+|---|---|---|---|---|
+| 1080p libx264 | all four `int8` | 0.503 s | 0.453 s (−10%) | 0.450 s (−11%) |
+| 1080p hevc_nvenc | all four `int8` | 0.540 s | 0.438 s (−19%) | 0.390 s (−28%) |
+| 4K libx264 | all four `int8` | 1.951 s | 1.550 s (−21%) | 1.464 s (−25%) |
+| 1080p libx264 | `bf16` | 0.931 s | 0.758 s (−19%) | 0.754 s (−19%) |
+
+With libx264 at 1080p the GPU is no longer the only limit, so the two ranges
+are close.
+
+Quality against `full` (all four `int8` options), on five 1080p clips of 61
+frames downscaled to 480×270, with the original as ground truth. They include a
+fast bike ride and an aerial shot at three times its speed:
+
+| `--window-size` | Range | PSNR against `full` | Ground truth PSNR | Temporal error | Detail |
+|---|---|---|---|---|---|
+| 16 | `medium` | 42.6–48.5 dB | −0.06 dB | +0.7% | −0.1% (worst clip −0.9%) |
+| 16 | `narrow` | 40.7–48.0 dB | +0.09 dB | −1.2% | −1.7% (−3.4%) |
+| 24 | `medium` | 41.6–48.1 dB | −0.06 dB | +0.7% | −0.4% (−1.9%) |
+| 32 | `narrow` | 39.7–47.6 dB | +0.08 dB | −0.8% | −2.3% (−5.5%) |
+
+The worst clip is the aerial shot, where the motion from the keyframes exceeds
+the narrow range: its most different frames look slightly softer. In the other
+clips the differences are hard to see. A smaller range for the keyframes than
+16×16 lowered the worst frame to 34 dB, so it is not offered.
+
 ## Other changes that affect speed or memory
 
 | Change | Effect |

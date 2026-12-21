@@ -3,7 +3,8 @@
 # planes are passed to the kernel separately instead of concatenated every frame
 # (same values). 2026-12-21: optional INT8 local attention (use_int8_attention) and
 # INT8 linear layers in the blocks (use_int8_linear); with INT8 attention, the
-# frames of a window can be replayed as a CUDA graph (use_frame_graph).
+# frames of a window can be replayed as a CUDA graph (use_frame_graph). Optional
+# smaller attention windows (use_attention_windows).
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import math
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -1007,6 +1008,22 @@ class FlashVSRConditionNet(nn.Module):
         self.condition_rgb_projection = nn.Linear(spatial_head_dim, output_channels)
         nn.init.zeros_(self.residual_projection.weight)
         nn.init.zeros_(self.residual_projection.bias)
+
+    def use_attention_windows(self, *, condition: int, video: int) -> None:
+        """Inference: other window sizes (tokens per side) for the video frames'
+        local attention to the condition planes and to the video planes. Smaller
+        than the trained ones is faster and changes the output slightly."""
+        if self.spatial_attention is None:
+            raise ValueError("This checkpoint does not use local attention.")
+        self.spatial_attention = replace(
+            self.spatial_attention,
+            start=(condition, condition),
+            end=(condition, condition),
+            video=(video, video),
+        )
+        for block in self.backbone.blocks:
+            block.attention.spatial_attention = self.spatial_attention
+        self._frame_graph = None
 
     def use_int8_attention(self, enabled: bool = True) -> None:
         """Inference: INT8 Q/K and FP16 P/V in the video frames' local attention

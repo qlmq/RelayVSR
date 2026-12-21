@@ -40,6 +40,9 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   linear layers of both models on INT8 tensor cores: windows about 45% faster
   at 1080p and 47% at 4K together, and Wan's weights take half the memory,
   while the output changes slightly (about 48 dB PSNR against the default).
+- **Optional smaller attention range:** `--flash-attention-range medium` or
+  `narrow` makes windows another 10–20% or 11–28% faster, with slightly less
+  detail; `narrow` softens very fast motion.
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
   BT.601 for everything and wrote no tags, which shifted hues in HD players).

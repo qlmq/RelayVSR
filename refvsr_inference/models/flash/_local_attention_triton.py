@@ -1,7 +1,8 @@
 # Modified in this fork (2026-12-20): the forward kernel skips key blocks whose
 # rows lie entirely outside the frame (bit-identical, 5-10% faster), and can read
 # the leading KV planes and the rest from two tensors (no concatenated copy).
-# 2026-12-21: an INT8 variant (triton_local_attention_int8, --flash-attention int8).
+# 2026-12-21: an INT8 variant (triton_local_attention_int8, --flash-attention int8);
+# every window reads only the columns it needs (same values with the trained windows).
 """Fused query-centred local attention for inference (forward only)."""
 
 import torch
@@ -105,7 +106,7 @@ def _forward(
             k_base, v_base, s_base, local_plane, planes = K, V, KS, plane, P1
         wh = WHS[source]
         ww = WWS[source]
-        cols = COLS
+        cols = COLS[source]
         rows = wh + BH - 1
         top, left = tile_y * BH - wh // 2, tile_x * BW - ww // 2
         # Blocks whose rows all lie outside the frame are fully masked: they
@@ -281,7 +282,7 @@ def _run(
         d,
         whs,
         wws,
-        triton.next_power_of_2(max(wws) + bw - 1),
+        tuple(triton.next_power_of_2(ww + bw - 1) for ww in wws),
         query_frames,
         len(windows),
         cp,
@@ -373,7 +374,7 @@ def triton_local_attention_int8(
             d,
             whs,
             wws,
-            triton.next_power_of_2(max(wws) + bw - 1),
+            tuple(triton.next_power_of_2(ww + bw - 1) for ww in wws),
             1,
             len(windows),
             0,

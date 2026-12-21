@@ -2,7 +2,7 @@
 # pinned CPU memory and be streamed to the GPU (runtime.offload.BlockStreamer), and
 # wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
 # (2026-12-21: also the Flash variant). 2026-12-21: optional INT8 linear layers in
-# Wan's blocks (wan_linear="int8").
+# Wan's blocks (wan_linear="int8"), and Flash's size.
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -107,8 +107,8 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="b
     linear weights in INT8 with FP32 scales for wan_linear="int8"),
     other_bytes (the rest of Wan and Flash), kv_bytes_per_token (one block's
     K and V cache for one token of every cached frame), checkpoint_bytes
-    (both checkpoints in ``dtype``: what loading holds in RAM),
-    flash_variant (its name, e.g. "S").
+    (both checkpoints in ``dtype``: what loading holds in RAM), flash_bytes
+    (Flash in ``dtype``), flash_variant (its name, e.g. "S").
     """
     size = torch.empty((), dtype=dtype).element_size()
     quantized = ()
@@ -130,13 +130,15 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="b
                 block_numel += numel
             else:
                 other_numel += numel
+    flash_numel = 0
     with safe_open(str(flash_path), framework="pt", device="cpu") as handle:
         flash_variant = json.loads(handle.metadata()["config"]).get("variant", "S")
         for key in handle.keys():
             numel = 1
             for extent in handle.get_slice(key).get_shape():
                 numel *= extent
-            other_numel += numel
+            flash_numel += numel
+    other_numel += flash_numel
     window = int(config.get("temporal_context_frames") or 4)
     inner = int(config["num_attention_heads"]) * int(config["attention_head_dim"])
     return {
@@ -145,5 +147,6 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="b
         "other_bytes": other_numel * size,
         "kv_bytes_per_token": 2 * window * inner * size,
         "checkpoint_bytes": (block_numel + other_numel) * size,
+        "flash_bytes": flash_numel * size,
         "flash_variant": flash_variant,
     }

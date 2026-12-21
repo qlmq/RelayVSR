@@ -35,11 +35,11 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
 - **Faster, same output:** input decoded ahead, output copied off the GPU
   asynchronously, and leaner attention and RoPE kernels: 15% faster at 1080p
   and 14% at 4K, with bit-identical output.
-- **Optional INT8:** `--flash-attention int8` and `--wan-linear int8` run
-  Flash's local attention and Wan's linear layers on INT8 tensor cores: windows
-  27–28% faster at 1080p and 4K together, and Wan's weights take half the
-  memory, while the output changes slightly (about 49 dB PSNR against the
-  default).
+- **Optional INT8:** `--flash-attention int8`, `--wan-linear int8` and
+  `--flash-linear int8` run Flash's local attention and the linear layers of
+  both models on INT8 tensor cores: windows 34% faster at 1080p and 37% at 4K
+  together, and Wan's weights take half the memory, while the output changes
+  slightly (about 48 dB PSNR against the default).
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
   BT.601 for everything and wrote no tags, which shifted hues in HD players).

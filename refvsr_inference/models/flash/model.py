@@ -1,7 +1,8 @@
 # Modified in this fork (2026-12-20): with local attention, the condition keys are
 # rotated once per stream (in place, in inference) and the condition and video KV
 # planes are passed to the kernel separately instead of concatenated every frame
-# (same values). 2026-12-21: optional INT8 local attention (use_int8_attention).
+# (same values). 2026-12-21: optional INT8 local attention (use_int8_attention) and
+# INT8 linear layers in the blocks (use_int8_linear).
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -153,6 +154,10 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         # key shift, INT8 keys, their scales, FP16 values).
         self.int8_attention = False
         self._int8_condition = None
+        # INT8 linear layers (inference, see FlashVSRConditionNet.use_int8_linear):
+        # (fused query/key/value, output) as Int8Linear, or None. A tuple, so
+        # they are not submodules (the state dict stays the checkpoint's).
+        self._int8_linear = None
 
     def prime_condition(
         self,
@@ -188,7 +193,11 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         key_rope: tuple[torch.Tensor, torch.Tensor],
         grid_size: tuple[int, int],
         end_condition_keep_mask: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, _KVCache]:
+        """hidden_states: normalized, or with INT8 linear layers quantize()'s
+        (INT8, scales) of the block input with the RMSNorm applied; then
+        ``residual`` (the block input) is added to the result."""
         query, current_key, current_value = self._project(hidden_states)
         if video_cache is None:
             video_key = current_key
@@ -211,6 +220,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
                 grid_size=grid_size,
                 end_condition_keep_mask=end_condition_keep_mask,
                 condition_planes=condition_planes,
+                residual=residual,
             )
             return attended, next_video_cache
         if (
@@ -229,6 +239,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
                 grid_size=grid_size,
                 condition_planes=condition_planes,
                 end_condition_keep_mask=end_condition_keep_mask,
+                residual=residual,
             )
             return attended, next_video_cache
         # Local attention reads the condition and video planes in place instead
@@ -265,6 +276,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             condition_planes=condition_planes,
             video_key=video_key,
             video_value=video_value,
+            residual=residual,
         )
         return attended, next_video_cache
 
@@ -280,6 +292,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         grid_size: tuple[int, int],
         condition_planes: int,
         end_condition_keep_mask: torch.Tensor | None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Local attention with INT8 Q/K and FP16 P/V (not bit-identical).
 
@@ -342,9 +355,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             kv_plane_mask,
             out_dtype=video_value.dtype,
         )
-        batch_size, _, num_tokens, _ = query.shape
-        attended = attended.transpose(1, 2).reshape(batch_size, num_tokens, self.dim)
-        return self.output(attended)
+        return self._output(attended, residual)
 
     def _project(
         self,
@@ -353,6 +364,8 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         key_projection: nn.Linear | None = None,
         value_projection: nn.Linear | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if isinstance(hidden_states, tuple):
+            return self._project_int8(*hidden_states)
         batch_size, num_tokens, _ = hidden_states.shape
         key_projection = self.key if key_projection is None else key_projection
         value_projection = self.value if value_projection is None else value_projection
@@ -381,6 +394,39 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         value = self.value_norm(value.transpose(1, 2))
         return query, key, value
 
+    def _project_int8(self, quantized, scales, dtype):
+        """_project of quantize()'s output (one sequence): one INT8 product
+        for the query, key and value, split as views."""
+        projected = self._int8_linear[0].multiply(quantized, scales, dtype=dtype)
+        num_tokens = projected.shape[0]
+        query = projected[:, : self.dim].view(1, num_tokens, self.num_heads, self.head_dim)
+        key, value = (
+            projected[:, start : start + self.kv_dim].view(
+                1, num_tokens, self.num_kv_groups, self.head_dim
+            )
+            for start in (self.dim, self.dim + self.kv_dim)
+        )
+        return (
+            query.transpose(1, 2),
+            self.key_norm(key.transpose(1, 2)),
+            self.value_norm(value.transpose(1, 2)),
+        )
+
+    def _output(self, attended, residual=None):
+        """The output projection of an attention result [B, H, T, D], plus
+        ``residual`` if given; INT8 (read in place) with use_int8_linear."""
+        batch_size, _, num_tokens, _ = attended.shape
+        if self._int8_linear is not None and residual is not None and batch_size == 1:
+            from ..wan._int8_linear import quantize
+
+            output = self._int8_linear[1].multiply(
+                *quantize(attended), dtype=residual.dtype, residual=residual.contiguous()
+            )
+            return output.view(residual.shape)
+        attended = attended.transpose(1, 2).reshape(batch_size, num_tokens, self.dim)
+        attended = self.output(attended)
+        return attended if residual is None else residual + attended
+
     def _attend(
         self,
         query: torch.Tensor,
@@ -398,10 +444,11 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         end_condition_keep_mask: torch.Tensor | None = None,
         video_key: torch.Tensor | None = None,
         video_value: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """With video_key / video_value (already rotated, key_rope None), key /
-        value are the rotated condition planes and the video planes follow."""
-        batch_size, _, num_tokens, _ = query.shape
+        value are the rotated condition planes and the video planes follow.
+        With ``residual``, returns residual + the result."""
         query = _RotaryEmbedding3D.apply(query, *query_rope)
         if key_rope is not None:
             key = _RotaryEmbedding3D.apply(key, *key_rope)
@@ -462,12 +509,7 @@ class _ConditionedGroupedQueryAttention(nn.Module):
                 video_key=video_key,
                 video_value=video_value,
             )
-        attended = attended.transpose(1, 2).reshape(
-            batch_size,
-            num_tokens,
-            self.dim,
-        )
-        return self.output(attended)
+        return self._output(attended, residual)
 
 
 class _ConditionedTransformerBlock(nn.Module):
@@ -494,6 +536,8 @@ class _ConditionedTransformerBlock(nn.Module):
         self.feed_forward_norm = nn.RMSNorm(dim, eps=norm_eps)
         self.feed_forward = _SwiGLU(dim=dim, hidden_dim=hidden_dim)
         self.gradient_checkpointing = gradient_checkpointing
+        # INT8 (gate_up, down) as Int8Linear, or None (see use_int8_linear).
+        self._int8_feed_forward = None
 
     def prime_condition(
         self,
@@ -522,6 +566,20 @@ class _ConditionedTransformerBlock(nn.Module):
         grid_size: tuple[int, int],
         end_condition_keep_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, _KVCache]:
+        if self._int8_ready(hidden_states):
+            from ..wan._int8_linear import quantize
+
+            hidden_states, cache = self.attention.forward_video(
+                (*quantize(hidden_states, norm=self.attention_norm), hidden_states.dtype),
+                video_cache=video_cache,
+                condition_cache=condition_cache,
+                query_rope=query_rope,
+                key_rope=key_rope,
+                grid_size=grid_size,
+                end_condition_keep_mask=end_condition_keep_mask,
+                residual=hidden_states,
+            )
+            return self._apply_feed_forward(hidden_states), cache
         attended, cache = self.attention.forward_video(
             self.attention_norm(hidden_states),
             video_cache=video_cache,
@@ -535,7 +593,27 @@ class _ConditionedTransformerBlock(nn.Module):
         hidden_states = self._apply_feed_forward(hidden_states)
         return hidden_states, cache
 
+    def _int8_ready(self, hidden_states):
+        return (
+            self._int8_feed_forward is not None
+            and not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] == 1
+        )
+
     def _apply_feed_forward(self, hidden_states):
+        if self._int8_ready(hidden_states):
+            from ..wan._int8_linear import quantize
+
+            gate_up, down = self._int8_feed_forward
+            projected = gate_up.multiply(
+                *quantize(hidden_states, norm=self.feed_forward_norm), dtype=hidden_states.dtype
+            )
+            residual = hidden_states.contiguous()
+            output = down.multiply(
+                *quantize(projected, swiglu=True), dtype=hidden_states.dtype, residual=residual
+            )
+            return output.view(hidden_states.shape)
         return hidden_states + self._feed_forward_residual(hidden_states)
 
     def _feed_forward_residual(
@@ -928,6 +1006,26 @@ class FlashVSRConditionNet(nn.Module):
             if isinstance(module, _ConditionedGroupedQueryAttention):
                 module.int8_attention = enabled
                 module._int8_condition = None
+
+    @torch.no_grad()
+    def use_int8_linear(self, enabled: bool = True) -> None:
+        """Inference on CUDA: INT8 weights and activations in the transformer
+        blocks' linear layers, with the RMSNorms, SwiGLU and residuals fused
+        (changes the output slightly)."""
+        from ..wan._int8_linear import fused
+
+        for block in self.backbone.blocks:
+            attention, feed_forward = block.attention, block.feed_forward
+            block._int8_feed_forward = attention._int8_linear = None
+            if enabled:
+                attention._int8_linear = (
+                    fused(attention.query, attention.key, attention.value),
+                    fused(attention.output),
+                )
+                block._int8_feed_forward = (
+                    fused(feed_forward.gate_up_proj),
+                    fused(feed_forward.down),
+                )
 
     @staticmethod
     def int8_attention_bytes(variant: str, tokens: int) -> int:

@@ -191,6 +191,41 @@ ground truth test above, PSNR fell by 0.005 dB and the temporal error rose
 by 0.008 (of 7.51), with or without `--flash-attention int8`; the amount of
 detail rose by 0.1%.
 
+## INT8 linear layers in Flash
+
+`--flash-linear int8` uses the same kernels for the linear layers in Flash's
+10 transformer blocks, which run on every frame. Flash's layers are narrow
+(512 wide), so the work around the products matters as much, and it is fused:
+
+- The RMSNorm before the attention and before the feed-forward is applied in
+  the kernel that quantizes its output, so the normalized BF16 tensor is never
+  written.
+- The query, key and value are one product (512 → 768).
+- SwiGLU (`silu(gate) × up`) is computed in the kernel that quantizes the
+  input of the feed-forward's second layer.
+- The attention output is quantized in place from the kernel's [heads, tokens,
+  64] layout (no transposed copy), and both residual additions happen in the
+  products' epilogues.
+- The quantization kernel handles several rows per program (16 for 512-wide
+  rows); the products use 128 × 128 × 64 tiles for K = 512.
+
+The per-window condition encoding keeps BF16 projections for the condition
+keys and values. The INT8 weights take about 30 MB.
+
+Interleaved runs (80 frames, window medians over 3 rounds, libx264):
+
+| Output | Default | `--flash-linear int8` | `--flash-attention int8 --wan-linear int8` | all three `int8` |
+|---|---|---|---|---|
+| 1920×1080 | 0.976 s | 0.874 s (−10%) | 0.696 s (−29%) | 0.641 s (−34%) |
+| 3840×2160 | 3.88 s | 3.50 s (−10%) | 2.83 s (−27%) | 2.44 s (−37%) |
+
+Against the `bf16` output (480×270 → 1080p, 241 frames), the difference is
+51.6 dB PSNR on average (48.2 dB for the worst frame) and SSIM 0.9986; with
+all three `int8` options, 48.2 dB (41.2 dB) and SSIM 0.9975. Against the
+ground truth test, PSNR fell by 0.009 dB and the temporal error rose by 0.015
+(all three: 0.011 dB and 0.022, of 7.51); the amount of detail rose by 0.3%
+(all three: 0.4%).
+
 ## Other changes that affect speed or memory
 
 | Change | Effect |

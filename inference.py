@@ -8,7 +8,7 @@
 # from CPU memory (--wan-offload-blocks / --wan-offload-kv) for 4K output on 16 GB GPUs,
 # with PyTorch's expandable_segments and Triton's FP fusion set by default, input
 # decoded ahead on a thread, and output frames copied off the GPU without waiting.
-# 2026-12-21: --flash-attention int8 and --wan-linear int8.
+# 2026-12-21: --flash-attention int8, --wan-linear int8 and --flash-linear int8.
 """Run with `python inference.py` after installing the project environment."""
 
 import _thread
@@ -92,6 +92,12 @@ def parse_args():
         help="Linear layers in Wan's transformer blocks: bf16 (default, the original output) "
         "or int8 (INT8 weights and activations on CUDA: faster keyframes, the output changes "
         "slightly, and Wan's weights take half the memory)",
+    )
+    parser.add_argument(
+        "--flash-linear", choices=["bf16", "int8"], default="bf16",
+        help="Linear layers in Flash's transformer blocks: bf16 (default, the original output) "
+        "or int8 (INT8 weights and activations on CUDA, with RMSNorm, SwiGLU and residuals "
+        "fused: faster frames, the output changes slightly)",
     )
     parser.add_argument(
         "--progress-json", action="store_true",
@@ -183,6 +189,8 @@ def plan_wan_offload(args, device, dtype, encoder):
     if args.flash_attention == "int8":
         flash_tokens = -(-height // 4) * -(-width // 4)
         other += FlashVSRConditionNet.int8_attention_bytes(profile["flash_variant"], flash_tokens)
+    if args.flash_linear == "int8":
+        other += profile["flash_bytes"] // 2  # INT8 copies of (most of) Flash's weights
     plan = plan_offload(
         height=height, width=width, blocks=profile["blocks"],
         block_bytes=profile["block_bytes"], other_bytes=other,
@@ -249,6 +257,8 @@ def main(args):
         total_frames=total, total_exact=exact,
     )
     device = torch.device(args.device)
+    if device.type != "cuda" and "int8" in (args.wan_linear, args.flash_linear):
+        raise ValueError("--wan-linear int8 and --flash-linear int8 need a CUDA device.")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     streamed_blocks, streamed_kv = plan_wan_offload(args, device, dtype, encoder)
     wan, flash = load_checkpoints(
@@ -258,6 +268,8 @@ def main(args):
     )
     if args.flash_attention == "int8":
         flash.use_int8_attention()
+    if args.flash_linear == "int8":
+        flash.use_int8_linear()
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
         sampling={

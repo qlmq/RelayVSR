@@ -2,6 +2,8 @@
 # like the rest of RelayVSR (see LICENSE).
 """YUV <-> RGB conversion with the right matrix, range and chroma siting.
 
+The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+
 PyAV's ``to_ndarray`` / ``from_ndarray`` convert with swscale's defaults:
 BT.601 whatever the tags say, centered chroma, and no tags on the result.
 HD sources are BT.709, and players read untagged HD video as BT.709, so the

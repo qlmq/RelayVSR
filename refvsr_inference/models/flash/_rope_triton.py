@@ -1,4 +1,4 @@
-# Added in this fork (2026-12-20; rope_quantize and quantize 2026-12-21). Licensed
+# Added in this fork (2026-12-20; rope_quantize 2026-12-21). Licensed
 # under the Apache License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Fused 3D RoPE for inference, bit-identical to _RotaryEmbedding3D.apply.
 
@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _rope(X, COS, SIN, OUT, T, H, xs0, xs1, xs2, ts0, HALF: tl.constexpr, BT: tl.constexpr):
     pid_t, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
@@ -78,7 +78,7 @@ def rope(tensor, cosines, sines):
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _rope_quantize(
     X, COS, SIN, SHIFT, OUT, SCALE, T, H, xs0, xs1, xs2, ts0,
     HAS_SHIFT: tl.constexpr, HALF: tl.constexpr, BT: tl.constexpr,
@@ -140,14 +140,3 @@ def rope_quantize(tensor, cosines, sines, shift=None):
             shift is not None, dim // 2, block, num_warps=4, enable_fp_fusion=False,
         )
     return output, scales
-
-
-def quantize(tensor, shift=None):
-    """quantize [B,H,T,D] per token like rope_quantize, without rotating."""
-    values = tensor.to(torch.float32)
-    if shift is not None:
-        values = values - shift[:, :, None, :]
-    scales = values.abs().amax(dim=-1).clamp_(min=1e-12) / 127.0
-    scaled = values / scales[..., None]
-    rounded = torch.where(scaled >= 0, scaled + 0.5, scaled - 0.5).trunc_()
-    return rounded.to(torch.int8), scales

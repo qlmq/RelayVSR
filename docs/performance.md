@@ -257,8 +257,26 @@ gated residuals of Wan's blocks afterwards changed little here (1080p: none,
 - Changing the attention kernel's `num_warps` / `num_stages` also gives
   identical output, but the current setting (4 / 2) was already the fastest.
 
-The GPU memory peak is unchanged; the page-locked output buffers take 6
-frames of host memory (150 MB at 4K, 300 MB for 10-bit).
+On 2026-12-24 (also bit-identical, 171 frames at 1080p and 116 at 4K, per frame, 2
+rounds):
+
+| Output | Options | Before | After |
+|---|---|---|---|
+| 1080p libx264 | default | 62.2 ms | 60.7 ms (−2%) |
+| 4K libx264 | default | 244 ms | 235 ms (−4%) |
+
+- **Contiguous tokens in Wan:** its embeddings are transposed views, and every block
+  kept that layout, so the fused modulation and residual kernels never ran for them.
+  One copy at the start makes a keyframe 6% faster (14% with the `int8` options).
+- **Longer queue in front of the encoder:** 12 instead of 4 finished frames wait in
+  page-locked memory. While the GPU works on a keyframe no frame arrives, and a CPU
+  encoder now has enough to go on with: 30.1 → 24.6 ms per frame at 1080p with all four
+  `int8` options, `medium` and libx264. No effect where the GPU is the limit.
+- **Overlap frame:** its output was already written with the last window, so only
+  its keys and values are computed in Flash's last block, and no pixels.
+
+The GPU memory peak is unchanged; the page-locked output buffers take 14
+frames of host memory (350 MB at 4K, 700 MB for 10-bit).
 
 ## INT8 local attention
 
@@ -343,8 +361,12 @@ detail rose by 0.1%.
   the kernel that quantizes its output, so the normalized BF16 tensor is never
   written.
 - The query, key and value are one product (512 → 768).
-- SwiGLU (`silu(gate) × up`) is computed in the kernel that quantizes the
-  input of the feed-forward's second layer.
+- SwiGLU (`silu(gate) × up`) and the quantization for the feed-forward's second
+  layer happen in the first product's epilogue (since 2026-12-24; before, in a kernel
+  of their own): the rows of gate and up alternate in the weight, so one program has
+  both. Each token gets a scale per 128 hidden columns, which is also a little more
+  accurate. The feed-forward takes 34% less time at 1080p, 27% at 4K. In Wan, whose
+  hidden layer is 14,336 wide, the same change is slower.
 - The attention output is quantized in place from the kernel's [heads, tokens,
   64] layout (no transposed copy), and both residual additions happen in the
   products' epilogues.
@@ -439,11 +461,12 @@ number of keys per query from the trained windows:
 | | Keyframes | Video frames | Attention kernel (INT8, 1080p / 4K) |
 |---|---|---|---|
 | `full` | 48×48 | 24×24 | 1.45 / 5.3 ms |
-| `medium` | 24×24 | 16×16 | 0.80 / 2.8 ms |
+| `medium` | 24×24 | 16×16 | 0.62 / 2.2 ms (0.80 / 2.8 ms before 2026-12-24) |
 | `narrow` | 16×16 | 16×16 | 0.49 / 1.7 ms |
 
-The kernel reads the columns each window needs, rounded up to a power of two;
-with the trained windows that is the same as before (bit-identical).
+The kernel reads the columns each window needs, rounded up to a power of two (INT8:
+to a multiple of 8, since 2026-12-24); with the trained windows that is the same as
+before (bit-identical). The times below are from before that change.
 
 Interleaved runs (80 frames, window medians, 3 rounds for libx264 at 1080p, 2
 for NVENC and 4K, 1 for `bf16`):
@@ -473,6 +496,73 @@ The worst clip is the aerial shot, where the motion from the keyframes exceeds
 the narrow range: its most different frames look slightly softer. In the other
 clips the differences are hard to see. A smaller range for the keyframes than
 16×16 lowered the worst frame to 34 dB, so it is not offered.
+
+## Shared attention range
+
+A program of the attention kernels computes a tile of neighboring queries. With one
+window per query it reads the union of their windows and masks most of it: `medium`
+reads 31×40 keyframe tokens for the 24×24 a query uses. The `tile` ranges let all
+queries of a tile attend to the same area
+(`refvsr_inference/models/flash/_tile_attention_triton.py`,
+`tile_attention_int8` in `refvsr_inference/models/wan/spatial_attention.py`):
+
+| | Tile | Area | Kernel at 1080p / 4K | Per-query windows |
+|---|---|---|---|---|
+| Flash, keyframes | 8×16 | 24×32, no mask | 0.34 / 1.2 ms in all | `medium` 0.63 / 2.2, `narrow` 0.47 / 1.6 ms |
+| Flash, video frames | 8×16 | 16×24, masked to the trained 24×24 | | |
+| Wan, 4 keyframes | 4×16 | 22×40, no mask | 0.83 / 2.9 ms | 1.41 / 5.2 ms |
+
+- In Flash every second layer moves the tiles by half their size, so that their edges
+  do not add up in the output. In Wan that made no
+  clear difference.
+- With `--flash-attention-range tile`, one more kernel normalizes, rotates and quantizes
+  a frame's queries, keys and values straight from the fused product, and the
+  attention writes INT8 for the next product.
+- `--flash-overlap reuse` skips the overlap frame altogether: the new window takes over
+  the video keys and values of the last one. They were computed from the same frame,
+  with the last window's keyframes.
+- Flash's kernel is compiled once per output width (about 5 s): knowing the width and
+  the tiles' alignment makes it 14% faster. The other new kernels take the frame size as an argument. With an
+  empty kernel cache the first window takes about 23 s (28 s with `medium` before).
+
+Time per frame after the first window, medians of interleaved runs (171 frames at
+1080p, 116 at 4K, 93 at 4K with NVENC). "Before" is the version of 2026-12-23 with the four `int8` options
+and `medium` (`--window-size 24`) or `narrow` (32); "after" has the four `int8`
+options and `--flash-attention-range tile --wan-attention-range tile --flash-overlap
+reuse`:
+
+| Output | Codec | `--window-size` | Before | After |
+|---|---|---|---|---|
+| 1920×1080 | libx264 | 24 | 28.0 ms | 21.2 ms (−24%) |
+| 1920×1080 | libx264 | 32 | 26.3 ms | 20.8 ms (−21%) |
+| 1920×1080 | hevc_nvenc | 24 | 23.8 ms | 15.9 ms (−33%) |
+| 1920×1080 | hevc_nvenc | 32 | 18.6 ms | 14.4 ms (−23%) |
+| 3840×2160 | libx264 | 24 | 90.7 ms | 63.3 ms (−30%) |
+| 3840×2160 | libx264 | 32 | 82.3 ms | 61.6 ms (−25%) |
+| 3840×2160 | hevc_nvenc | 24 | 89.6 ms | 57.9 ms (−35%) |
+| 3840×2160 | hevc_nvenc | 32 | 68.9 ms | 49.5 ms (−28%) |
+
+The GPU peak did not change. With libx264 the encoder is now the limit: slower presets
+gain less. At `slow`, CRF 16, x264 alone takes 37 ms per 1080p frame, and the time per
+frame only went from 43.5 to 40.4 ms.
+
+Quality on nine 1080p clips (47 or 54 frames, downscaled to 480×270, the original as
+ground truth; fast pans among them), against the trained windows with the four `int8`
+options:
+
+| `--window-size` | Ranges | PSNR (worst frame) | Ground truth PSNR | Temporal error | Detail (worst clip) |
+|---|---|---|---|---|---|
+| 24 | `medium` | 43.2 dB (27.4) | −0.05 dB | +0.5% | −0.2% (−3.1%) |
+| 24 | both `tile`, `reuse` | 39.9 dB (29.5) | +0.05 dB | −0.5% | −1.3% (−2.6%) |
+| 32 | `narrow` | 41.8 dB (30.5) | +0.14 dB | −1.6% | −2.3% (−7.9%) |
+| 32 | both `tile`, `reuse` | 40.0 dB (32.7) | +0.05 dB | −0.5% | −1.1% (−2.0%) |
+
+With the 2× model (eight clips, 960×540 → 1080p, `--window-size 24`): `medium`
+40.6 dB (27.9), −0.12 dB, +1.2%, detail 0.0% (−1.4%); `tile` 40.2 dB (31.2), +0.05 dB,
+−0.1%, −0.8% (−2.3%). No tile pattern is visible, also with the contrast raised.
+
+Smaller windows for Wan (18×32, 14×24) were tried and dropped: 0.5 and 0.8 dB less
+against the ground truth.
 
 ## Other changes that affect speed or memory
 

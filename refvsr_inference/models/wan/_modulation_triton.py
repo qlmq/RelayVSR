@@ -16,7 +16,7 @@ import triton.language as tl
 _ROWS, _COLUMNS = 8, 512  # per program
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _scale_add(
     X, FACTOR, ADD, OUT, T, D, GATED: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr
 ):

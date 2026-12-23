@@ -46,9 +46,11 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   linear layers of both models on INT8 tensor cores: windows about 45% faster
   at 1080p and 47% at 4K together, and Wan's weights take half the memory,
   while the output changes slightly (about 48 dB PSNR against the default).
-- **Optional smaller attention range:** `--flash-attention-range medium` or
-  `narrow` makes windows another 10–20% or 11–28% faster, with slightly less
-  detail; `narrow` softens very fast motion.
+- **Optional shared attention range:** with INT8, `--flash-attention-range tile`,
+  `--wan-attention-range tile` and `--flash-overlap reuse` let neighboring tokens
+  share the area they attend to: about 1% less detail for much shorter windows.
+  With `--window-size 24` and NVENC, 1080p takes 16 ms and 4K 58 ms per frame.
+  (`medium` and `narrow` are smaller ranges per token; they also work without INT8.)
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
   BT.601 for everything and wrote no tags, which shifted hues in HD players).

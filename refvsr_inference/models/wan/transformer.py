@@ -6,6 +6,8 @@
 # inference (same values), and with INT8 linear layers fused LayerNorms; optional INT8
 # spatial attention (use_int8_attention). The 2x model (upscale_factor=2), whose
 # lq_proj reads the native LR frame.
+# 2026-12-24: contiguous tokens for the fused kernels (same values); optional spatial
+# attention with one window per query tile (use_tile_attention).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -222,7 +224,7 @@ class WanAttnProcessor:
                 raise ValueError("Streaming cache requires separate Q/K rotary positions.")
             if attn.int8_attention and isinstance(block_mask, SpatialAttentionSpec):
                 hidden_states = _int8_spatial_attention(
-                    query, key, value, self_attn_cache, rotary_emb, block_mask
+                    query, key, value, self_attn_cache, rotary_emb, block_mask, attn.tile_attention
                 )
                 hidden_states = hidden_states.flatten(2, 3)
                 return attn.to_out[1](attn.to_out[0](hidden_states))
@@ -260,16 +262,16 @@ class WanAttnProcessor:
         return hidden_states
 
 
-def _int8_spatial_attention(query, key, value, cache, rotary_emb, spec):
+def _int8_spatial_attention(query, key, value, cache, rotary_emb, spec, tiles):
     """Streaming spatial attention with INT8 Q/K and FP16 P/V: the cache keeps
     V in FP16; Q and the cached K are rotated and quantized in one kernel."""
     from ._rope_triton import rotate_quantize, supported
-    from .spatial_attention import spatial_attention_int8
+    from .spatial_attention import spatial_attention_int8, tile_attention_int8
 
     key, value = cache.update(key, value.to(torch.float16), rotary_emb.frame_index)
     if not (supported(query, *rotary_emb.query) and supported(key, *rotary_emb.key)):
         raise ValueError("INT8 Wan attention requires CUDA inference in BF16 or FP16.")
-    return spatial_attention_int8(
+    return (tile_attention_int8 if tiles else spatial_attention_int8)(
         *rotate_quantize(query, *rotary_emb.query),
         *rotate_quantize(key, *rotary_emb.key),
         value,
@@ -389,6 +391,7 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
     _default_processor_cls = WanAttnProcessor
     _available_processors = [WanAttnProcessor]
     int8_attention = False  # set by WanTransformer3DModel.use_int8_attention
+    tile_attention = False  # set by WanTransformer3DModel.use_tile_attention
 
     def __init__(
         self,
@@ -1173,6 +1176,15 @@ class WanTransformer3DModel(
         Set it before a stream starts: its KV cache then holds V in FP16."""
         for block in self.blocks:
             block.attn1.int8_attention = enabled
+            block.attn1.tile_attention = False
+
+    def use_tile_attention(self) -> None:
+        """After use_int8_attention: one spatial window per tile of 4 x 16 queries instead
+        of one per query (1.7 to 1.8 times as fast)."""
+        if not all(block.attn1.int8_attention for block in self.blocks):
+            raise ValueError("Wan's tile attention needs its INT8 attention.")
+        for block in self.blocks:
+            block.attn1.tile_attention = True
 
     def build_lq_proj(self):
         from .lq_proj import LQ4xProj
@@ -1404,6 +1416,9 @@ class WanTransformer3DModel(
             if lq_videos is None:
                 raise ValueError("lq_videos is required when use_lq_condition=True.")
             hidden_states = hidden_states + self.lq_proj(lq_videos)
+        # The embeddings are transposed views; without this every block would keep
+        # that layout, which the fused kernels do not take (same values).
+        hidden_states = hidden_states.contiguous()
         block_mask = None
         if streaming_state is None:
             block_mask = self._get_block_causal_attention_mask(

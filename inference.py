@@ -15,6 +15,8 @@
 # 2026-12-22: PyTorch and the models are imported after the arguments are checked and
 # the cancel watch has started; the encoder table, the writer and the progress lines
 # are the same files as ReCaVSR's.
+# 2026-12-24: --flash-attention-range tile, --wan-attention-range and --flash-overlap;
+# a longer queue in front of the encoder.
 """Run with `python inference.py` after installing the project environment."""
 
 import argparse
@@ -107,9 +109,16 @@ def parse_args():
     parser.add_argument(
         "--flash-attention-range", choices=list(FLASH_ATTENTION_WINDOWS), default="full",
         help="Area of Flash's local attention around each token: full (default, as trained: "
-        "48x48 tokens in the keyframes, 24x24 in the video frames), medium (24x24 and 16x16) "
-        "or narrow (16x16 in both). Smaller is faster and changes the output slightly; narrow "
-        "softens very fast motion",
+        "48x48 tokens in the keyframes, 24x24 in the video frames), medium (24x24 and 16x16), "
+        "narrow (16x16 in both) or tile (8x16 tokens share the area around them, 24x32 and "
+        "16x24; needs --flash-attention int8 and --flash-linear int8). Smaller is faster and "
+        "changes the output slightly; tile is the fastest and closer to full than medium",
+    )
+    parser.add_argument(
+        "--flash-overlap", choices=["decode", "reuse"], default="decode",
+        help="The frame that ends a window and starts the next: decode it again for the new "
+        "window (default, the original output) or reuse what Flash remembers of it (one frame "
+        "less per window, almost the same output)",
     )
     parser.add_argument(
         "--wan-linear", choices=["bf16", "int8"], default="bf16",
@@ -129,6 +138,12 @@ def parse_args():
         "(INT8 Q/K and FP16 P/V on CUDA: faster keyframes, the output changes slightly)",
     )
     parser.add_argument(
+        "--wan-attention-range", choices=["full", "tile"], default="full",
+        help="Area of Wan's spatial attention, 22x40 tokens in the current and the last three "
+        "keyframes: around each token (full, default, as trained) or one for every 4x16 tokens "
+        "(tile, needs --wan-attention int8: faster keyframes, the output changes slightly)",
+    )
+    parser.add_argument(
         "--progress-json", action="store_true",
         help=f"Also print machine-readable progress lines ('{PROGRESS_PREFIX}{{json}}') "
         "with the events start, temporary, chunk (one per window) and done, and stop "
@@ -140,7 +155,10 @@ def parse_args():
 
 WEIGHTS = Path(__file__).resolve().parent / "weights"
 # --flash-attention-range: tokens per side in the (keyframes, video frames).
-FLASH_ATTENTION_WINDOWS = {"full": (48, 24), "medium": (24, 16), "narrow": (16, 16)}
+FLASH_ATTENTION_WINDOWS = {
+    "full": (48, 24), "medium": (24, 16), "narrow": (16, 16), "tile": (48, 24)
+}
+ENCODER_QUEUE = 12  # finished frames waiting for the encoder, in pinned memory
 
 
 def offload_count(value):
@@ -290,6 +308,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         )
     commit = available_commit()
     needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + encoding + PROCESS_MEMORY
+    needed += ENCODER_QUEUE * 6 * size[0] * size[1]  # up to 16-bit RGB
     if commit is not None and needed > commit:
         raise MemoryError(
             f"This run needs about {needed / GIB:.0f} GiB of virtual memory (RAM and page file; "
@@ -368,6 +387,15 @@ def main(args):
         raise ValueError("The --wan-* int8 and --flash-linear int8 options need a CUDA device.")
     if args.wan_attention == "int8" and args.dtype == "fp32":
         raise ValueError("--wan-attention int8 needs --dtype bf16 or fp16.")
+    if args.wan_attention_range == "tile" and args.wan_attention != "int8":
+        raise ValueError("--wan-attention-range tile needs --wan-attention int8.")
+    if args.flash_attention_range == "tile" and (
+        "bf16" in (args.flash_attention, args.flash_linear) or args.dtype == "fp32"
+    ):
+        raise ValueError(
+            "--flash-attention-range tile needs --flash-attention int8, --flash-linear int8 "
+            "and --dtype bf16 or fp16."
+        )
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     streamed_blocks, streamed_kv = plan_wan_offload(
         args, scale, size, lr_size, device, dtype, encoder
@@ -377,17 +405,21 @@ def main(args):
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
         wan_linear=args.wan_linear,
     )
-    if args.flash_attention_range != "full":
+    if args.flash_attention_range in ("medium", "narrow"):
         condition, video = FLASH_ATTENTION_WINDOWS[args.flash_attention_range]
         flash.use_attention_windows(condition=condition, video=video)
     if args.flash_attention == "int8":
         flash.use_int8_attention()
     if args.flash_linear == "int8":
         flash.use_int8_linear()
+    if args.flash_attention_range == "tile":
+        flash.use_tile_attention()
     if args.flash_attention == "int8":
         flash.use_frame_graph()  # after the other options: it records their kernels
     if args.wan_attention == "int8":
         wan.use_int8_attention()
+    if args.wan_attention_range == "tile":
+        wan.use_tile_attention()
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
         sampling={
@@ -412,6 +444,7 @@ def main(args):
         window_size=args.window_size,
         seed=args.seed,
         lr_size=lr_size,
+        reuse_history=args.flash_overlap == "reuse",
     )
     # Decoding ahead into page-locked memory keeps the GPU from waiting for
     # the next input frame and makes its upload asynchronous.
@@ -424,7 +457,11 @@ def main(args):
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
     try:
-        with VideoWriter(args.output, fps, encoder, prefix=".refvsr-") as writer:
+        # The encoder catches up while the GPU works on a keyframe (as long as about
+        # ten frames), if enough frames are waiting.
+        with VideoWriter(
+            args.output, fps, encoder, prefix=".refvsr-", queue_frames=ENCODER_QUEUE
+        ) as writer:
             emit_progress(emit, "temporary", path=str(writer.temporary))
             window, window_frames, window_started = 0, 0, time.perf_counter()
             for result in stream.frames(packets):

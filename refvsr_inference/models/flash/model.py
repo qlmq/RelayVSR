@@ -5,7 +5,10 @@
 # INT8 linear layers in the blocks (use_int8_linear); with INT8 attention, the
 # frames of a window can be replayed as a CUDA graph (use_frame_graph). Optional
 # smaller attention windows (use_attention_windows). The 2x model
-# (upscale_factor=2), with 8 instead of 4 LR pixels per token.
+# (upscale_factor=2), with 8 instead of 4 LR pixels per token. 2026-12-24: INT8
+# attention with one key area per query tile (use_tile_attention) and SwiGLU quantized
+# inside its product; a window can continue the last one's video history
+# (begin_stream's history), or decode the frame they share only for it (history_only).
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -164,6 +167,9 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         # (fused query/key/value, output) as Int8Linear, or None. A tuple, so
         # they are not submodules (the state dict stays the checkpoint's).
         self._int8_linear = None
+        # None, or whether this layer's query tiles are moved by half a tile
+        # (inference, see FlashVSRConditionNet.use_tile_attention).
+        self._tile_shift = None
 
     def prime_condition(
         self,
@@ -204,6 +210,18 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         """hidden_states: normalized, or with INT8 linear layers quantize()'s
         (INT8, scales) of the block input with the RMSNorm applied; then
         ``residual`` (the block input) is added to the result."""
+        if self._tile_shift is not None:
+            if end_condition_keep_mask is not None:
+                raise ValueError("Tile attention does not support end-condition masks.")
+            return self._forward_video_tile(
+                *hidden_states,
+                video_cache=video_cache,
+                condition_cache=condition_cache,
+                query_rope=query_rope,
+                key_rope=key_rope,
+                grid_size=grid_size,
+                residual=residual,
+            )
         query, current_key, current_value = self._project(hidden_states)
         if video_cache is None:
             video_key = current_key
@@ -309,31 +327,10 @@ class _ConditionedGroupedQueryAttention(nn.Module):
         and centred keys use the INT8 range better (as in SageAttention).
         """
         from ._local_attention_triton import triton_local_attention_int8
-        from ._rope_triton import quantize, rope_quantize
+        from ._rope_triton import rope_quantize
 
         condition_tokens = condition_cache.key.shape[2]
-        prepared = self._int8_condition
-        if prepared is None or prepared[0]() is not condition_cache.key:
-            self._int8_condition = prepared = None  # free the last window's first
-            rotated = _RotaryEmbedding3D.apply(
-                condition_cache.key, *(table[:condition_tokens] for table in key_rope)
-            )
-            shift = rotated.float().mean(dim=2)
-            key, key_scale = quantize(rotated, shift)
-            del rotated
-            tensors = (
-                shift,
-                key,
-                key_scale,
-                condition_cache.value.to(torch.float16).contiguous(),
-            )
-            if self._int8_storage is not None:
-                for stored, tensor in zip(self._int8_storage, tensors, strict=True):
-                    stored.copy_(tensor)
-                tensors = self._int8_storage
-            prepared = (weakref.ref(condition_cache.key), *tensors)
-            self._int8_condition = prepared
-        _, shift, key, key_scale, value = prepared
+        shift, key, key_scale, value = self.prepare_int8_condition(condition_cache, key_rope)
         query, query_scale = rope_quantize(query, *query_rope)
         video_key, video_key_scale = rope_quantize(
             video_key, *(table[condition_tokens:] for table in key_rope), shift=shift
@@ -366,6 +363,70 @@ class _ConditionedGroupedQueryAttention(nn.Module):
             out_dtype=video_value.dtype,
         )
         return self._output(attended, residual)
+
+    def prepare_int8_condition(self, condition_cache, key_rope):
+        """(key shift, INT8 keys, their scales, FP16 values) of a window's condition KV,
+        computed once per window."""
+        from ._rope_triton import rope_quantize
+
+        prepared = self._int8_condition
+        if prepared is None or prepared[0]() is not condition_cache.key:
+            self._int8_condition = prepared = None  # free the last window's first
+            rope = tuple(table[: condition_cache.key.shape[2]] for table in key_rope)
+            rotated = _RotaryEmbedding3D.apply(condition_cache.key, *rope)
+            shift = rotated.mean(dim=2, dtype=torch.float32)
+            del rotated
+            key, key_scale = rope_quantize(condition_cache.key, *rope, shift=shift)
+            tensors = (
+                shift,
+                key,
+                key_scale,
+                condition_cache.value.to(torch.float16).contiguous(),
+            )
+            if self._int8_storage is not None:
+                for stored, tensor in zip(self._int8_storage, tensors, strict=True):
+                    stored.copy_(tensor)
+                tensors = self._int8_storage
+            prepared = (weakref.ref(condition_cache.key), *tensors)
+            self._int8_condition = prepared
+        return prepared[1:]
+
+    def _forward_video_tile(
+        self, quantized, scales, dtype, *, video_cache, condition_cache, query_rope, key_rope,
+        grid_size, residual,
+    ):
+        """forward_video with INT8 layers and one key area per query tile. The products'
+        inputs and outputs stay INT8 around the attention, and the video cache holds the
+        last frame only, its values in FP16."""
+        from ..wan._int8_linear import Chunked
+        from ._tile_attention_triton import prepare_qkv, tile_attention_int8
+
+        condition_tokens, tokens = condition_cache.key.shape[2], quantized.shape[0]
+        if condition_tokens != 2 * tokens:
+            raise ValueError("Tile attention requires two condition planes.")
+        shift, *condition = self.prepare_int8_condition(condition_cache, key_rope)
+        projected = self._int8_linear[0].multiply(quantized, scales, dtype=dtype)
+        query, query_scale, key, key_scale, value, cache_key = prepare_qkv(
+            projected,
+            None if video_cache is None else (video_cache.key, video_cache.value),
+            query_rope,
+            tuple(table[condition_tokens : condition_tokens + tokens] for table in key_rope),
+            shift,
+            self.key_norm,
+            self.value_norm,
+            self.num_heads,
+        )
+        attended = tile_attention_int8(
+            query, query_scale, *condition, key, key_scale, value, *grid_size,
+            video_window=self.spatial_attention.video,
+            shifted=self._tile_shift,
+            has_previous=video_cache is not None,
+        )
+        output = self._int8_linear[1].multiply(
+            Chunked.heads(*attended), dtype=dtype, residual=residual.contiguous()
+        )
+        cache = _KVCache(key=cache_key, value=value[:, :, tokens:])
+        return output.view(residual.shape), cache
 
     def _project(
         self,
@@ -546,7 +607,7 @@ class _ConditionedTransformerBlock(nn.Module):
         self.feed_forward_norm = nn.RMSNorm(dim, eps=norm_eps)
         self.feed_forward = _SwiGLU(dim=dim, hidden_dim=hidden_dim)
         self.gradient_checkpointing = gradient_checkpointing
-        # INT8 (gate_up, down) as Int8Linear, or None (see use_int8_linear).
+        # INT8 (Int8SwiGLU, Int8Linear), or None (see use_int8_linear).
         self._int8_feed_forward = None
 
     def prime_condition(
@@ -603,6 +664,18 @@ class _ConditionedTransformerBlock(nn.Module):
         hidden_states = self._apply_feed_forward(hidden_states)
         return hidden_states, cache
 
+    def video_history(self, hidden_states: torch.Tensor) -> _KVCache:
+        """The video KV that forward_video caches for a window's first frame, without its
+        output."""
+        if self._int8_ready(hidden_states):
+            from ..wan._int8_linear import quantize
+
+            normed = (*quantize(hidden_states, norm=self.attention_norm), hidden_states.dtype)
+        else:
+            normed = self.attention_norm(hidden_states)
+        _, key, value = self.attention._project(normed)
+        return _KVCache(key=key, value=value)
+
     def _int8_ready(self, hidden_states):
         return (
             self._int8_feed_forward is not None
@@ -616,12 +689,9 @@ class _ConditionedTransformerBlock(nn.Module):
             from ..wan._int8_linear import quantize
 
             gate_up, down = self._int8_feed_forward
-            projected = gate_up.multiply(
-                *quantize(hidden_states, norm=self.feed_forward_norm), dtype=hidden_states.dtype
-            )
-            residual = hidden_states.contiguous()
+            hidden = gate_up.multiply(*quantize(hidden_states, norm=self.feed_forward_norm))
             output = down.multiply(
-                *quantize(projected, swiglu=True), dtype=hidden_states.dtype, residual=residual
+                hidden, dtype=hidden_states.dtype, residual=hidden_states.contiguous()
             )
             return output.view(hidden_states.shape)
         return hidden_states + self._feed_forward_residual(hidden_states)
@@ -706,8 +776,10 @@ class _ConditionedStreamingTransformer(nn.Module):
         height: int,
         width: int,
         end_condition_keep_mask: torch.Tensor | None = None,
+        history_only: bool = False,
     ) -> tuple[torch.Tensor, tuple[_KVCache, ...]]:
-
+        """With ``history_only`` (a window's first frame, whose output is not needed), the
+        last block computes its cache only."""
         grid_size = (height, width)
         tokens_per_frame = height * width
         keep_tokens = (self.max_video_frames - 1) * tokens_per_frame
@@ -744,6 +816,14 @@ class _ConditionedStreamingTransformer(nn.Module):
             strict=True,
         ):
             assert condition_cache is not None
+            if (
+                history_only
+                and video_cache is None
+                and block is self.blocks[-1]
+                and block.attention._tile_shift is None
+            ):
+                next_video_caches.append(block.video_history(hidden_states))
+                break
             hidden_states, next_video_cache = block.forward_video(
                 hidden_states,
                 video_cache=video_cache,
@@ -1031,13 +1111,30 @@ class FlashVSRConditionNet(nn.Module):
             block.attention.spatial_attention = self.spatial_attention
         self._frame_graph = None
 
+    def use_tile_attention(self) -> None:
+        """Inference, after use_int8_attention and use_int8_linear: the queries of a tile
+        share the keys around it (_tile_attention_triton). About 1.9 times as fast as
+        24x24 / 16x16 windows and closer to the trained windows' output."""
+        attentions = [block.attention for block in self.backbone.blocks]
+        if (
+            self.spatial_attention is None
+            or self.condition_mode != "endpoints"
+            or self.backbone.max_video_frames != 2
+            or any(a.head_dim != 64 or a._int8_linear is None for a in attentions)
+            or not all(a.int8_attention for a in attentions)
+        ):
+            raise ValueError("Tile attention needs INT8 attention and INT8 linear layers.")
+        for index, attention in enumerate(attentions):
+            attention._tile_shift = index % 2 == 1
+        self._frame_graph = None
+
     def use_int8_attention(self, enabled: bool = True) -> None:
         """Inference: INT8 Q/K and FP16 P/V in the video frames' local attention
         (about 1.55x faster attention; changes the output slightly)."""
         for module in self.modules():
             if isinstance(module, _ConditionedGroupedQueryAttention):
                 module.int8_attention = enabled
-                module._int8_condition = None
+                module._int8_condition = module._tile_shift = None
         self._frame_graph = None
 
     @torch.no_grad()
@@ -1045,19 +1142,19 @@ class FlashVSRConditionNet(nn.Module):
         """Inference on CUDA: INT8 weights and activations in the transformer
         blocks' linear layers, with the RMSNorms, SwiGLU and residuals fused
         (changes the output slightly)."""
-        from ..wan._int8_linear import fused
+        from ..wan._int8_linear import Int8SwiGLU, fused
 
         self._frame_graph = None
         for block in self.backbone.blocks:
             attention, feed_forward = block.attention, block.feed_forward
-            block._int8_feed_forward = attention._int8_linear = None
+            block._int8_feed_forward = attention._int8_linear = attention._tile_shift = None
             if enabled:
                 attention._int8_linear = (
                     fused(attention.query, attention.key, attention.value),
                     fused(attention.output),
                 )
                 block._int8_feed_forward = (
-                    fused(feed_forward.gate_up_proj),
+                    Int8SwiGLU(feed_forward.gate_up_proj),
                     fused(feed_forward.down),
                 )
 
@@ -1080,7 +1177,7 @@ class FlashVSRConditionNet(nn.Module):
             and self.backbone.max_video_frames == 2
             and end_condition_keep_mask is None
             and self.backbone._inference_rope_plans is not None
-            and all(b.attention._int8_condition is not None for b in self.backbone.blocks)
+            and all(b.attention.int8_attention for b in self.backbone.blocks)
             and lr_frame.is_cuda
             and lr_frame.shape[0] == 1
             and tokens <= self._frame_graph.MAX_TOKENS
@@ -1150,8 +1247,13 @@ class FlashVSRConditionNet(nn.Module):
         input_height: int,
         input_width: int,
         end_condition_keep_mask: torch.Tensor | None = None,
+        history: FlashVSRConditionState | None = None,
     ) -> FlashVSRConditionState:
-        """Create a fresh LR history using two independently prepared endpoints."""
+        """Create a fresh LR history using two independently prepared endpoints.
+
+        ``history``: the state after the previous window's last frame, which is this
+        window's first. Its video KV is taken over and the frame is not decoded again
+        (the stream starts at frame index 1): almost the same output for less work."""
         if self.training or self.condition_mode != "endpoints":
             raise RuntimeError("begin_stream requires eval() and endpoint mode.")
         factor = self.encoder_downsample_factor
@@ -1173,15 +1275,22 @@ class FlashVSRConditionNet(nn.Module):
             _KVCache(torch.cat((a.key, b.key), dim=2), torch.cat((a.value, b.value), dim=2))
             for a, b in zip(start.caches, end.caches, strict=True)
         )
+        if history is not None and (
+            history.frame_index < 1
+            or (history.batch_size, history.input_height, history.input_width)
+            != (start.batch_size, input_height, input_width)
+        ):
+            raise ValueError("The history does not match the new stream.")
         return FlashVSRConditionState(
-            video=(None,) * self.depth,
+            video=(None,) * self.depth if history is None else history.video,
+            frame_index=0 if history is None else 1,
             condition=caches,
             batch_size=start.batch_size,
             input_height=input_height,
             input_width=input_width,
             total_frames=total_frames,
             spatial_attention=self.spatial_attention,
-            primed=True,
+            primed=history is None,
             end_condition_keep_mask=(
                 end_condition_keep_mask.clone() if end_condition_keep_mask is not None else None
             ),
@@ -1218,7 +1327,9 @@ class FlashVSRConditionNet(nn.Module):
         end_condition_latent: torch.Tensor | None = None,
         total_frames: int | None = None,
         end_condition_keep_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, FlashVSRConditionState]:
+        history_only: bool = False,
+    ) -> tuple[torch.Tensor | None, FlashVSRConditionState]:
+        """``history_only``: only the state is needed; the output may be None."""
         output, next_state, _ = self._decode_step_impl(
             lr_frame,
             state,
@@ -1227,6 +1338,7 @@ class FlashVSRConditionNet(nn.Module):
             end_condition_keep_mask=end_condition_keep_mask,
             total_frames=total_frames,
             return_condition_hidden=False,
+            history_only=history_only,
         )
         return output, next_state
 
@@ -1240,8 +1352,9 @@ class FlashVSRConditionNet(nn.Module):
         total_frames: int | None,
         return_condition_hidden: bool,
         end_condition_keep_mask: torch.Tensor | None = None,
+        history_only: bool = False,
     ) -> tuple[
-        torch.Tensor,
+        torch.Tensor | None,
         FlashVSRConditionState,
         torch.Tensor | None,
     ]:
@@ -1355,7 +1468,10 @@ class FlashVSRConditionNet(nn.Module):
                 end_condition_keep_mask=state_end_condition_keep_mask,
                 height=token_height,
                 width=token_width,
+                history_only=history_only,
             )
+            if history_only:
+                return None, video_caches
             output = self._reconstruct(
                 hidden_states,
                 lr_frame=lr_frame,
@@ -1366,12 +1482,26 @@ class FlashVSRConditionNet(nn.Module):
 
         tokens = token_height * token_width
         if self._graph_ready(lr_frame, state, tokens, state_end_condition_keep_mask):
+            _, key_rope = self.backbone._build_video_rope(
+                frame_index=state.frame_index,
+                previous_frames=1,
+                condition_temporal_positions=condition_temporal_positions,
+                height=token_height,
+                width=token_width,
+                device=lr_frame.device,
+                dtype=lr_frame.dtype,
+            )
+            # The graph reads the window's condition KV from fixed buffers: a new
+            # window's is written there first.
+            for block, cache in zip(self.backbone.blocks, condition_caches, strict=True):
+                block.attention.prepare_int8_condition(cache, key_rope)
             output, video_caches = self._frame_graph.step(
                 decode, lr_frame, state.video, tokens, self.backbone._inference_rope_plans
             )
         else:
             output, video_caches = decode(lr_frame, state.video)
-        output = output[..., : height * self.upscale_factor, : width * self.upscale_factor]
+        if output is not None:
+            output = output[..., : height * self.upscale_factor, : width * self.upscale_factor]
         next_state = FlashVSRConditionState(
             video=video_caches,
             condition=condition_caches,

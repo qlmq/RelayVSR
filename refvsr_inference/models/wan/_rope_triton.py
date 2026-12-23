@@ -18,7 +18,7 @@ import triton.language as tl
 _TOKENS = 16  # per program
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _rotate(
     X, COS, SIN, OUT, T, H, x_batch_stride, x_token_stride, x_head_stride, table_stride,
     HALF: tl.constexpr, BT: tl.constexpr,
@@ -43,7 +43,7 @@ def _rotate(
         target += 2 * HALF
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _rotate_quantize(
     X, COS, SIN, OUT, SCALE, T, H, x_batch_stride, x_token_stride, x_head_stride, table_stride,
     HALF: tl.constexpr, BT: tl.constexpr,

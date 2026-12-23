@@ -1,5 +1,7 @@
 # Modified in this fork (2026-12-21): the 2x model (Wan reads the native frame and
 # the padding grid follows the scale); optional resizing of the input (lr_size).
+# 2026-12-24: the frame two windows share is decoded for its history only, or not
+# again (reuse_history).
 """Bounded-lookahead collaboration with immediate, ordered frame delivery."""
 
 from __future__ import annotations
@@ -75,7 +77,11 @@ class CollaborativeFrameStream:
         reuse_endpoint_kv=True,
         precompute_rope=True,
         lr_size=None,
+        reuse_history=False,
     ):
+        """``reuse_history``: a window's first frame, which was the previous window's last,
+        is not decoded again; the new window continues with its video KV (a slightly
+        different output for one Flash frame less per window)."""
         if window_size < 2:
             raise ValueError("Collaborative window_size must be at least 2.")
         if flash_model.condition_mode != "endpoints":
@@ -100,6 +106,7 @@ class CollaborativeFrameStream:
         self.lr_size = None if lr_size is None else tuple(lr_size)
         self.seed = seed
         self.reuse_endpoint_kv = reuse_endpoint_kv
+        self.reuse_history = reuse_history and reuse_endpoint_kv
         self.precompute_rope = precompute_rope
         self.last_keyframe_indices: deque[int] = deque(maxlen=10000)
         self.keyframe_count = 0
@@ -180,6 +187,7 @@ class CollaborativeFrameStream:
         start_latent, start_prepared = keyframe(first)
         start = first
         first_window = True
+        state = None
         while True:
             window = [start, *islice(iterator, self.window_size - 1)]
             for offset, packet in enumerate(window):
@@ -203,12 +211,17 @@ class CollaborativeFrameStream:
                     total_frames=count,
                     input_height=ph,
                     input_width=pw,
+                    history=None if first_window or not self.reuse_history else state,
                 )
                 if self.reuse_endpoint_kv
                 else None
             )
             pending_timings.append(("flash_condition", span.finish()))
             for offset, packet in enumerate(window):
+                # The overlap has already been emitted: only its history matters.
+                overlap = offset == 0 and not first_window
+                if overlap and self.reuse_history:
+                    continue
                 span = DeviceSpan(self.device)
                 native = prepare_lr(
                     packet.rgb, device=self.device, dtype=self.dtype, stride=stride, size=(h, w)
@@ -222,12 +235,13 @@ class CollaborativeFrameStream:
                     }
                 pending_timings.append(("flash_input", span.finish()))
                 span = DeviceSpan(self.device)
-                prediction, state = self.flash.decode_step(native, state, **kwargs)
+                prediction, state = self.flash.decode_step(
+                    native, state, history_only=overlap, **kwargs
+                )
                 pending_timings.append(("flash", span.finish()))
                 if self.capture_state:
                     self.last_flash_state = state
-                # The overlap must update history, but has already been emitted.
-                if first_window or offset:
+                if not overlap:
                     timings = tuple(pending_timings)
                     pending_timings.clear()
                     yield OutputFrame(

@@ -21,7 +21,7 @@ import av
 import numpy as np
 import torch
 
-from .color import YUVEncoderInput
+from .color import ROOM_AFTER, YUVEncoderInput
 from .encoding import CONTAINER_FORMATS
 
 
@@ -159,7 +159,10 @@ class VideoWriter:
             # The queue's frames, the one being converted, and the one being copied.
             self.buffers = queue.Queue()
             for _ in range(self.queue.maxsize + 2):
-                self.buffers.put(torch.empty(frame.shape, dtype=frame.dtype, pin_memory=True))
+                memory = torch.empty(
+                    frame.numel() + ROOM_AFTER, dtype=frame.dtype, pin_memory=True
+                )
+                self.buffers.put(memory[: frame.numel()].view(frame.shape))
         while True:
             self._raise_error()
             try:
@@ -196,7 +199,7 @@ class VideoWriter:
             if isinstance(item, tuple):  # a CUDA frame being copied
                 buffer, copied = item
                 copied.synchronize()
-                yuv = self.to_yuv(buffer.numpy())
+                yuv = self.to_yuv(buffer.numpy(), in_place=True)
                 self.buffers.put(buffer)
             else:
                 yuv = self.to_yuv(item)

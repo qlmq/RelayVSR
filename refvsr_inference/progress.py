@@ -2,7 +2,7 @@
 # like the rest of RelayVSR (see LICENSE).
 """Progress lines for a front end, "cancel" on stdin, and how a canceled run ends.
 
-The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+The same file in the RelayVSR, ReCaVSR, SwiftVR and SeedVR forks: change them together.
 Only the standard library: the script imports this before PyTorch.
 """
 

@@ -182,24 +182,27 @@ changes (see [Speed and memory](performance.md)).
 | `--wan-offload-kv` | `auto` | How many of those also keep their KV cache in CPU memory. |
 
 `auto` estimates the GPU memory each plan needs from the input size and
-picks the fewest blocks that fit in the GPU memory free before the models
-load, keeping 2 GiB free for other programs if there is enough RAM for it (0.8 GiB
-otherwise; see [Speed and memory](performance.md#when-other-programs-use-the-gpu)). With an NVENC codec it also reserves the encoder's
-memory (about 0.75 GiB at 1080p, 2.3 GiB at 4K). The plan is printed:
+picks the fewest blocks that fit in the GPU memory that no program uses before the
+models load, keeping 2 GiB of it free in case other programs grow, if there is enough
+RAM for it (0.8 GiB otherwise; see
+[Speed and memory](performance.md#when-other-programs-use-the-gpu)). With an NVENC
+codec it also reserves the encoder's memory (about 0.75 GiB at 1080p, 2.3 GiB at 4K).
+The plan is printed:
 
 ```text
 Memory: Wan weights of 4/30 blocks in CPU memory (1.2 GiB pinned); estimated GPU use 12.3 of 12.6 GiB
 Memory: Wan weights of 30/30 blocks and KV caches of 8 in CPU memory (12.1 GiB pinned); estimated GPU use 12.0 of 12.1 GiB
 ```
 
-If nothing fits (output larger than about 3840×2160 on 16 GB, or other programs
-using the GPU), or the RAM is too small for the page-locked part, the run
-stops with a `MemoryError` before the models load. So it does on Windows when the
-virtual memory (RAM and page file, in which Windows counts GPU memory too) has too
-little left: about 21 GiB at 1080p and 32 GiB at 4K (14 and 21–23 GiB with all the `int8` and `tile`
-options), and with `libsvtav1` at its
-default preset 3 GiB more at 1080p and 9 GiB more at 4K (12 GiB with presets 0–2). Numbers given by hand are
-used as given, with a warning if they may not fit.
+If nothing fits (output larger than about 3840×2160 on 16 GB), or the RAM is too
+small for the page-locked part, the run stops with a `MemoryError` before the models
+load. If it is other programs that leave too little GPU memory, it goes on with a
+warning: Windows then pages their memory out, which can be very slow. On Windows it
+also stops when the virtual memory (RAM and page file, in which Windows counts GPU
+memory too) has too little left: about 21 GiB at 1080p and 32 GiB at 4K (14 and
+21–23 GiB with all the `int8` and `tile` options), and with `libsvtav1` at its default
+preset 3 GiB more at 1080p and 9 GiB more at 4K (12 GiB with presets 0–2). Numbers
+given by hand are used as given, with a warning if they may not fit.
 
 ## Progress and cancellation
 

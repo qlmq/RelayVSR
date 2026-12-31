@@ -128,9 +128,10 @@ Wan outside the blocks and Flash             0.29 GiB
 
 with tokens per frame = ⌈height / 8⌉ × ⌈width / 8⌉ of the input (bf16; FP32
 doubles the working memory). It matched measured peaks within 0.05 GiB. The
-plan must fit in the free GPU memory minus
+plan must fit in the GPU memory that no program uses (asked from the driver through
+NVML: on Windows CUDA's own number leaves out what other programs use) minus
 
-- 2 GiB for other programs and what the estimate does not see (cuBLAS
+- 2 GiB for other programs that grow and what the estimate does not see (cuBLAS
   workspaces, kernels), or 0.8 GiB if that needs more RAM than there is or does
   not fit (a plan that left 0.5 GB free ran 9% slower),
 - the allocator's fragmentation: 0.3 × working memory with
@@ -161,6 +162,12 @@ The 4× model behaves the same. What remains at 1 GiB is the other program's
 share of the GPU. A program that takes more than about 2 GiB during a run can
 still slow it down; `--wan-offload-blocks 30 --wan-offload-kv 30` then leaves the
 most room (4K: 5.3 GB at the same speed, for 20 GiB of page-locked memory).
+
+Since 2026-12-31 `auto` also counts what other programs already use when a run starts:
+CUDA's own number, on Windows, does not contain it. Beside a program that kept using
+4 GiB of GPU memory, a 4K run (four `int8`, `tile`, `reuse`, `--window-size 24`, av1_nvenc)
+had not finished its second window after two minutes before; now it takes 46 ms per frame,
+and 39 ms alone.
 
 Windows also counts GPU memory in its limit for virtual memory (RAM + page file),
 and refuses allocations beyond it with RAM to spare; NVENC then fails to open
@@ -585,6 +592,31 @@ With hevc_nvenc (`p7`, `uhq`, CQ 16) a frame takes 10.7 ms at 1080p and 39.0 ms 
 to being the limit: with these settings av1_nvenc alone takes 9.4 ms at 1080p and 38 ms at 4K
 (hevc_nvenc 7.9 and 32 ms), and libx264 always is. So `--window-size 32` gains only 6% at 1080p
 (10.3 ms) and 2% at 4K (38.8 ms).
+
+### With the default window
+
+With `--window-size 16`, the default, Wan makes its reference frames from the same input
+frames as without any option, so the output keeps the details of the default one; a larger
+window makes others. Per frame (av1_nvenc, 140 frames, 2 rounds in turns; without options
+as measured [above](#speed-ups-with-bit-identical-output)), and against the default output on
+the seven clips below:
+
+| Options | 1080p | 4K | GPU peak | PSNR (worst frame) | Ground truth PSNR | Temporal error | Detail (worst clip) |
+|---|---|---|---|---|---|---|---|
+| none | 61.5 ms | 237 ms | 14.8 / 14.6 GiB | | | | |
+| four `int8` | 31.9 ms | 125 ms | 11.7 / 14.7 GiB | see below | | | |
+| + both `tile`, `reuse` | 13.2 ms | 49.2 ms | 9.9 / 13.4 GiB | 44.6 dB (38.2) | −0.02 dB | +1.0% | −0.3% (−1.7%) |
+| + `--window-size 24` | 11.2 ms | 39.6 ms | 9.9 / 13.4 GiB | 35.5 dB (26.2) | −0.04 dB | 0.0% | −1.5% (−4.9%) |
+
+On two of the clips (park_joy at three times its speed, old_town_cross) the PSNR against the
+default output was 46.5 and 43.5 dB with the four `int8` options, and 49.8 and 46.9 dB with
+`--dtype fp16` alone: changing only the 16-bit format already makes about half of that
+squared difference. With the 2× model the third row's was 43.7 and 41.6 dB, and its ground
+truth PSNR 0.00 and 0.08 dB above that without options.
+
+The GPU peaks are those of the whole GPU, with 2 GiB used by other programs, and from before
+`auto` counted these ([above](#when-other-programs-use-the-gpu)). It now stays at 13.4 and
+13.2 GiB without options, and at 12.2 GiB at 4K with the `tile` options, at the same speed.
 
 ### Quality
 

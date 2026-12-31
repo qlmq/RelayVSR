@@ -1,5 +1,6 @@
-# Added in this fork (2026-12-20; mixed dtypes and buffers 2026-12-21). Licensed under
-# the Apache License, Version 2.0, like the rest of RelayVSR (see LICENSE).
+# Added in this fork (2026-12-20; mixed dtypes and buffers 2026-12-21; what other programs
+# use 2026-12-31). Licensed under the Apache License, Version 2.0, like the rest of
+# RelayVSR (see LICENSE).
 """Stream transformer blocks' weights (and KV caches) from pinned CPU memory.
 
 Wan's 30 blocks hold 9.2 GiB of bf16 weights but run only on keyframes, so
@@ -21,6 +22,7 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
@@ -251,6 +253,38 @@ def nvenc_bytes(out_height, out_width):
     """GPU memory of an NVENC session at this output size (with lookahead and
     two passes): measured 0.65 GiB at 1080p and 2.0 GiB at 4K, plus slack."""
     return int((0.25 + 0.25 * out_height * out_width / 1e6) * GIB)
+
+
+# _nvml and free_gpu_memory: the same in the ReCaVSR (runtime/offload.py) and SeedVR
+# (memory.py) forks; change them together.
+@lru_cache(maxsize=None)
+def _nvml(index):
+    """The driver's management library and its handle of a CUDA device, or None."""
+    try:
+        name = "nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1"
+        library, handle = ctypes.CDLL(name), ctypes.c_void_p()
+        uuid = str(torch.cuda.get_device_properties(index).uuid)
+        uuid = uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+        if library.nvmlInit_v2() or library.nvmlDeviceGetHandleByUUID(
+            uuid.encode(), ctypes.byref(handle)
+        ):
+            return None
+        return library, handle
+    except (AttributeError, OSError):
+        return None
+
+
+def free_gpu_memory(device):
+    """GPU memory that no program uses, in bytes. On Windows CUDA's own number leaves out
+    what other programs use: it is what this one may have by paging theirs out."""
+    free = torch.cuda.mem_get_info(device)[0]
+    nvml = _nvml(torch.device(device).index or 0)
+    if nvml is not None:
+        library, handle = nvml
+        memory = (ctypes.c_ulonglong * 3)()  # total, free, used
+        if not library.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)):
+            free = min(free, memory[1])
+    return free
 
 
 def available_commit():

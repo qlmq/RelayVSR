@@ -19,7 +19,8 @@
 # a longer queue in front of the encoder.
 # 2026-12-31: both tile options run in CUDA C kernels (refvsr_inference/kernels), with
 # half the KV cache; a whole window of input is decoded ahead; the check of virtual
-# memory counts the waiting frames at the output's size, not the input's.
+# memory counts the waiting frames at the output's size, not the input's; the plan for
+# Wan leaves out the GPU memory that other programs use.
 """Run with `python inference.py` after installing the project environment."""
 
 import argparse
@@ -251,6 +252,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         PROCESS_MEMORY,
         ROOMY_MARGIN,
         available_commit,
+        free_gpu_memory,
         nvenc_bytes,
         plan_offload,
         wan_tokens_per_frame,
@@ -272,7 +274,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         given_blocks = min(given_blocks, profile["blocks"])
     if given_kv is not None:
         given_kv = min(given_kv, given_blocks if given_blocks is not None else profile["blocks"])
-    free, _ = torch.cuda.mem_get_info(device)
+    free, limit = free_gpu_memory(device), torch.cuda.mem_get_info(device)[0]
     reserve = nvenc_bytes(scale * height, scale * width) if encoder.spec.family == "nvenc" else 0
     other = profile["other_bytes"]
     if lr_size != size:  # an input frame, as uint8 and FP32, while it is resized
@@ -294,9 +296,8 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         height=height, width=width, blocks=profile["blocks"],
         block_bytes=profile["block_bytes"], other_bytes=other,
         kv_block_bytes=kv_block_bytes,
-        dtype_bytes=torch.empty((), dtype=dtype).element_size(), free_bytes=free,
-        reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
-        stride=stride,
+        dtype_bytes=torch.empty((), dtype=dtype).element_size(), reserve_bytes=reserve,
+        streamed_blocks=given_blocks, streamed_kv=given_kv, stride=stride,
     )
     available = psutil.virtual_memory().available
     encoding = encoder.cpu_memory(scale * height, scale * width)
@@ -309,14 +310,19 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
             return encoding
         return plan.pinned + max(profile["checkpoint_bytes"], encoding)
 
-    plan = None
-    if None in (given_blocks, given_kv):
+    # With room for other programs to grow, without it, and last by paging their memory out.
+    rooms = [(free, ROOMY_MARGIN), (free, MARGIN), (limit, MARGIN)]
+    if None not in (given_blocks, given_kv):
+        del rooms[0]  # nothing to choose
+    for room, margin in rooms:
         try:
-            plan = plan_offload(**sizes, margin=ROOMY_MARGIN)
+            plan = plan_offload(**sizes, free_bytes=room, margin=margin)
         except MemoryError:
-            pass
-    if plan is None or ram_needed(plan) + 2 * GIB > available:
-        plan = plan_offload(**sizes, margin=MARGIN)
+            if (room, margin) == rooms[-1]:
+                raise
+            continue
+        if ram_needed(plan) + 2 * GIB <= available:
+            break
     print_line(f"Memory: {plan.describe()}")
     needed = ram_needed(plan)
     if needed and needed + 2 * GIB > available:
@@ -326,7 +332,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
             f"{available / GIB:.1f} GiB is available."
         )
     commit = available_commit()
-    needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + encoding + PROCESS_MEMORY
+    needed = plan.pinned + min(1.1 * plan.peak, limit) + reserve + encoding + PROCESS_MEMORY
     needed += ENCODER_QUEUE * 6 * scale * height * scale * width  # up to 16-bit RGB
     needed += frames_ahead(args, size) * 3 * size[0] * size[1]
     if commit is not None and needed > commit:
@@ -337,7 +343,15 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         )
     if plan.peak > plan.budget:
         sys.stderr.write("Warning: the given offload counts may not fit in GPU memory.\n")
-        sys.stderr.flush()
+    elif room != free:
+        # Not an error: the driver pages other programs' memory out, but that can take
+        # longer than the work itself.
+        sys.stderr.write(
+            f"Warning: this run needs about {(plan.peak + reserve + margin) / GIB:.1f} GiB of GPU "
+            f"memory and other programs leave {free / GIB:.1f} GiB free; it may be very slow or "
+            "stand still until they are closed.\n"
+        )
+    sys.stderr.flush()
     return plan.streamed_blocks, plan.streamed_kv
 
 

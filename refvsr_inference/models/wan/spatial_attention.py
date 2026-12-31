@@ -1,6 +1,5 @@
 # Modified in this fork (2026-12-21): an INT8 variant (spatial_attention_int8,
-# --wan-attention int8). 2026-12-24: one window per query tile (tile_attention_int8,
-# --wan-attention-range tile).
+# --wan-attention int8).
 """Exact boundary-preserving spatial attention for inference on CUDA.
 
 Q/K already carry spatial RoPE and their resolved temporal RoPE. Each program handles a 2-D query
@@ -197,101 +196,6 @@ def spatial_attention_int8(query, query_scale, key, key_scale, value, spec, dtyp
     return _launch(
         query.transpose(1, 2), key.transpose(1, 2), value, spec, dtype, query_scale, key_scale
     )
-
-
-@triton.jit(do_not_specialize=["KEY_FRAMES", "HEIGHT", "WIDTH"])
-def _tile_forward(
-    Q, Q_SCALE, K, K_SCALE, V, OUT, v_token_stride, v_head_stride,
-    KEY_FRAMES, HEIGHT, WIDTH,
-    WH: tl.constexpr, WW: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr,
-    BH: tl.constexpr, BW: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-):
-    """One query frame; every query of a tile attends to the same window."""
-    n = HEIGHT * WIDTH
-    head = tl.program_id(2)
-    tile_y, tile_x = tl.program_id(0) * BH, tl.program_id(1) * BW
-    index = tl.arange(0, BM)
-    qy, qx = tile_y + index // BW, tile_x + index % BW
-    valid_q = (qy < HEIGHT) & (qx < WIDTH)
-    qi = tl.where(valid_q, qy * WIDTH + qx, 0)
-    # Around the tile's centre, inside the frame.
-    top = tl.minimum(tl.maximum(tile_y + BH // 2 - WH // 2, 0), HEIGHT - WH)
-    left = tl.minimum(tl.maximum(tile_x + BW // 2 - WW // 2, 0), WIDTH - WW)
-    d = tl.arange(0, DIM)
-    q = tl.load(Q + (head * n + qi[:, None]) * DIM + d[None, :], valid_q[:, None], 0)
-    softmax_scale: tl.constexpr = DIM**-0.5 * 1.4426950408889634  # for exp2
-    q_scale = tl.load(Q_SCALE + head * n + qi, valid_q, 0.0) * softmax_scale
-    acc = tl.full((BM, DIM), 0, tl.float32)
-    maximum = tl.full((BM,), -float("inf"), tl.float32)
-    denominator = tl.full((BM,), 0, tl.float32)
-    for frame in range(0, KEY_FRAMES):
-        for block in range(0, tl.cdiv(WH * WW, BN)):
-            p = block * BN + tl.arange(0, BN)
-            valid_k = p < WH * WW
-            token = frame * n + (top + p // WW) * WIDTH + left + p % WW
-            token = tl.where(valid_k, token, 0)
-            ki = head * KEY_FRAMES * n + token
-            k = tl.load(K + ki[None, :] * DIM + d[:, None], valid_k[None, :], 0)
-            k_scale = tl.load(K_SCALE + ki, valid_k, 0.0)
-            # One scale per token: the integer dot products are exact.
-            scores = tl.dot(q, k).to(tl.float32) * (q_scale[:, None] * k_scale[None, :])
-            scores = tl.where(valid_k[None, :], scores, -float("inf"))
-            new_max = tl.maximum(maximum, tl.max(scores, 1))
-            probabilities = tl.exp2(scores - new_max[:, None])
-            correction = tl.exp2(maximum - new_max)
-            v = tl.load(
-                V + token[:, None] * v_token_stride + head * v_head_stride + d[None, :],
-                valid_k[:, None],
-                0,
-            )
-            # FP16 sums within a block of keys, FP32 across blocks.
-            acc = acc * correction[:, None] + tl.dot(
-                probabilities.to(tl.float16), v, out_dtype=tl.float16
-            ).to(tl.float32)
-            denominator = denominator * correction + tl.sum(probabilities, 1)
-            maximum = new_max
-    tl.store(
-        OUT + (qi[:, None] * HEADS + head) * DIM + d[None, :],
-        acc / denominator[:, None],
-        valid_q[:, None],
-    )
-
-
-def tile_attention_int8(query, query_scale, key, key_scale, value, spec, dtype):
-    """spatial_attention_int8 with one window per tile of 4 x 16 queries, centred on the
-    tile instead of on every query: as many keys per query, but a program reads those of
-    one window rather than the union of 64 (22 x 40 tokens per frame instead of 25 x 64).
-    A query sees up to 2 rows and 8 columns less on one side, and more on the other.
-    One compiled kernel serves every frame size of at least one window."""
-    b, heads, n, dim = query.shape
-    height, width, frames = spec.height, spec.width, spec.key_frames
-    if (
-        b != 1
-        or n != height * width
-        or key.shape != (b, heads, frames * n, dim)
-        or value.shape != (b, frames * n, heads, dim)
-        or value.stride(-1) != 1
-        or query.dtype != torch.int8
-        or key.dtype != torch.int8
-        or value.dtype != torch.float16
-        or spec.temporal_window < frames
-        or not all(
-            t.is_cuda and t.is_contiguous() for t in (query, query_scale, key, key_scale)
-        )
-    ):
-        raise ValueError("INT8 tile attention: unexpected tensors.")
-    output = torch.empty((b, n, heads, dim), dtype=dtype, device=query.device)
-    bh, bw, bn = 4, 16, 64
-    grid = (triton.cdiv(height, bh), triton.cdiv(width, bw), heads)
-    with torch.cuda.device(query.device):
-        _tile_forward[grid](
-            query, query_scale, key, key_scale, value, output, value.stride(1), value.stride(2),
-            frames, height, width,
-            WH=min(spec.window_height, height), WW=min(spec.window_width, width),
-            HEADS=heads, DIM=dim, BH=bh, BW=bw, BM=bh * bw, BN=bn,
-            num_warps=4, num_stages=2,
-        )
-    return output
 
 
 def _launch(query, key, value, spec, dtype, query_scale=None, key_scale=None):

@@ -1,7 +1,7 @@
 # Modified in this fork (2026-12-21): the 2x model (Wan reads the native frame and
 # the padding grid follows the scale); optional resizing of the input (lr_size).
 # 2026-12-24: the frame two windows share is decoded for its history only, or not
-# again (reuse_history).
+# again (reuse_history). 2026-12-31: the next frame is uploaded ahead (FrameUpload).
 """Bounded-lookahead collaboration with immediate, ordered frame delivery."""
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ class InputFrame:
 @dataclass(frozen=True)
 class OutputFrame:
     index: int
-    rgb: torch.Tensor  # GPU/CPU float BCHW in [-1,1]
+    rgb: torch.Tensor  # GPU/CPU float BCHW in [-1,1]; from Flash's tile kernels, finished HWC
     source_time: float
     arrival_time: float
     window_start: int
@@ -53,6 +53,51 @@ def prepare_lr(frame: torch.Tensor, *, device, dtype, stride: int = 8, size=None
         x = F.interpolate(x.float(), size=(h, w), mode="bicubic", align_corners=False, antialias=True)
         x = x.clamp_(0, 255).div_(127.5).sub_(1.0).to(dtype)
     return F.pad(x, (0, (-w) % stride, 0, (-h) % stride), mode="replicate")
+
+
+class FrameUpload:
+    """Copies input frames to the GPU one frame ahead, on a stream of their own.
+
+    On the compute stream, a frame's upload waited for the download of the frame before
+    (a GeForce runs one copy at a time), and the GPU stood still meanwhile. Two buffers
+    take turns: a copy waits, on the GPU, until the frame before last has been read.
+    """
+
+    def __init__(self, device):
+        self.device = torch.device(device)
+        self.stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        self.slots = [None, None]  # (buffer, the event after which it is free)
+        self.ahead = None  # (frame, its buffer, the event after its copy)
+        self.turn = 0
+
+    def start(self, frame: torch.Tensor):
+        if self.stream is None or self.ahead is not None and self.ahead[0] is frame:
+            return
+        self.turn = 1 - self.turn
+        buffer, free = self.slots[self.turn] or (None, None)
+        compute = torch.cuda.current_stream(self.device)
+        with torch.cuda.stream(self.stream):
+            if buffer is None or buffer.shape != frame.shape:
+                # This stream's own memory: the compute stream's could still be in use by
+                # work that it has yet to do.
+                buffer, free = torch.empty_like(frame, device=self.device), None
+                buffer.record_stream(compute)  # not reused, once freed, before it was read
+            if free is not None:
+                self.stream.wait_event(free)
+            buffer.copy_(frame, non_blocking=True)
+            self.ahead = frame, buffer, self.stream.record_event()
+
+    def read(self, frame: torch.Tensor, convert):
+        """convert(the frame on the GPU), which must not return a view of it."""
+        if self.stream is None:
+            return convert(frame)
+        self.start(frame)
+        (_, buffer, copied), self.ahead = self.ahead, None
+        compute = torch.cuda.current_stream(self.device)
+        compute.wait_event(copied)
+        converted = convert(buffer)
+        self.slots[self.turn] = buffer, compute.record_event()
+        return converted
 
 
 class CollaborativeFrameStream:
@@ -147,6 +192,7 @@ class CollaborativeFrameStream:
         )
         self.last_keyframe_indices.clear()
         self.keyframe_count = 0
+        upload = FrameUpload(self.device)
 
         pending_timings = []
 
@@ -217,15 +263,20 @@ class CollaborativeFrameStream:
                 else None
             )
             pending_timings.append(("flash_condition", span.finish()))
-            for offset, packet in enumerate(window):
+            length, waiting = len(window), deque(window)
+            del window  # the frames can go one by one
+            for offset in range(length):
+                packet = waiting.popleft()
                 # The overlap has already been emitted: only its history matters.
                 overlap = offset == 0 and not first_window
                 if overlap and self.reuse_history:
                     continue
                 span = DeviceSpan(self.device)
-                native = prepare_lr(
-                    packet.rgb, device=self.device, dtype=self.dtype, stride=stride, size=(h, w)
-                )
+                native = upload.read(packet.rgb, lambda rgb: prepare_lr(
+                    rgb, device=self.device, dtype=self.dtype, stride=stride, size=(h, w)
+                ))
+                if waiting:
+                    upload.start(waiting[0].rgb)
                 kwargs = {}
                 if offset == 0 and not self.reuse_endpoint_kv:
                     kwargs = {
@@ -236,7 +287,8 @@ class CollaborativeFrameStream:
                 pending_timings.append(("flash_input", span.finish()))
                 span = DeviceSpan(self.device)
                 prediction, state = self.flash.decode_step(
-                    native, state, history_only=overlap, **kwargs
+                    native, state, history_only=overlap, size=(h * self.scale, w * self.scale),
+                    **kwargs,
                 )
                 pending_timings.append(("flash", span.finish()))
                 if self.capture_state:
@@ -246,7 +298,7 @@ class CollaborativeFrameStream:
                     pending_timings.clear()
                     yield OutputFrame(
                         packet.index,
-                        prediction[..., : h * self.scale, : w * self.scale],
+                        prediction,
                         packet.source_time,
                         packet.arrival_time,
                         start.index,
@@ -255,5 +307,5 @@ class CollaborativeFrameStream:
                     )
             first_window = False
             start, start_latent, start_prepared = end, end_latent, end_prepared
-            if len(window) < self.window_size:
+            if length < self.window_size:
                 return

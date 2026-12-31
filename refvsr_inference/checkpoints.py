@@ -3,7 +3,8 @@
 # wan_memory_profile() reads the sizes used to plan that from the checkpoint headers
 # (2026-12-21: also the Flash variant). 2026-12-21: optional INT8 linear layers in
 # Wan's blocks (wan_linear="int8"), and Flash's size. The 2x checkpoints
-# (relayvsr-*-x2-v1), and wan_scale() / flash_scale().
+# (relayvsr-*-x2-v1), and wan_scale() / flash_scale(). 2026-12-31: the cached frames
+# in wan_memory_profile().
 """Load separate Wan and Flash safetensors checkpoints."""
 
 import json
@@ -140,9 +141,10 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="b
     Returns blocks, block_bytes (one Wan block as it runs: in ``dtype``, its
     linear weights in INT8 with FP32 scales for wan_linear="int8"),
     other_bytes (the rest of Wan and Flash), kv_bytes_per_token (one block's
-    K and V cache for one token of every cached frame), checkpoint_bytes
-    (both checkpoints in ``dtype``: what loading holds in RAM), flash_bytes
-    (Flash in ``dtype``), flash_variant (its name, e.g. "S").
+    K and V cache for one token of every cached frame), context_frames (how
+    many frames that is), checkpoint_bytes (both checkpoints in ``dtype``: what
+    loading holds in RAM), flash_bytes (Flash in ``dtype``), flash_variant (its
+    name, e.g. "S").
     """
     size = torch.empty((), dtype=dtype).element_size()
     quantized = ()
@@ -180,6 +182,7 @@ def wan_memory_profile(wan_path, flash_path, dtype=torch.bfloat16, wan_linear="b
         "block_bytes": max(block_bytes.values()),
         "other_bytes": other_numel * size,
         "kv_bytes_per_token": 2 * window * inner * size,
+        "context_frames": window,
         "checkpoint_bytes": (block_numel + other_numel) * size,
         "flash_bytes": flash_numel * size,
         "flash_variant": flash_variant,

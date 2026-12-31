@@ -17,7 +17,8 @@
   models load). For 4K, 32 GB or more: up to 15 GiB of page-locked memory
   while processing, and while the models load also the whole Wan checkpoint
   (9.7 GiB) plus 2 GiB. On Windows, also free virtual memory (RAM + page
-  file): about 21 GiB for 1080p and 31 GiB for 4K.
+  file): about 21 GiB for 1080p and 32 GiB for 4K. With all the `int8` and
+  `tile` options 4K needs less: about 23 GiB, 4 GiB of it page-locked.
 - Python 3.11–3.13 and [uv](https://docs.astral.sh/uv/).
 
 ## Install with uv
@@ -32,7 +33,9 @@ This creates `.venv` in the repository root with exactly the versions in
 - PyTorch 2.16 `+cu132` from the PyTorch package index (the original used
   PyTorch 2.10 with `--extra cu128`, which PyTorch 2.16 no longer offers).
 - Triton 3.9: `triton` on Linux, `triton-windows` on Windows. RelayVSR's
-  spatial attention kernels need it on CUDA.
+  spatial attention kernels need it on CUDA. The kernels of the `tile` attention
+  ranges are CUDA C, compiled at the first run by the NVRTC library that comes with
+  PyTorch: no compiler is needed, but an RTX 30 series GPU or later.
 - diffusers 0.43.0, PyAV 19 (PyAV 18 on Python 3.11), and the rest of the
   dependencies in `pyproject.toml`.
 

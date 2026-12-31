@@ -2,7 +2,7 @@
 # like the rest of RelayVSR (see LICENSE).
 """YUV <-> RGB conversion with the right matrix, range and chroma siting.
 
-The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+The same file in the RelayVSR, ReCaVSR, SwiftVR and SeedVR forks: change them together.
 
 PyAV's ``to_ndarray`` / ``from_ndarray`` convert with swscale's defaults:
 BT.601 whatever the tags say, centered chroma, and no tags on the result.
@@ -24,6 +24,7 @@ from fractions import Fraction
 
 import av
 import av.filter
+import numpy as np
 
 # AVColorSpace -> the scale filter's color matrix names.
 _MATRICES = {
@@ -125,7 +126,9 @@ class YUVEncoderInput:
             options = "in_range=pc:out_color_matrix=bt709:out_range=tv:out_chroma_loc=left"
             self.graph = _graph(width, height, source, self.pixel_format, options)
             self.key = (width, height, source)
-        frame = av.VideoFrame.from_ndarray(rgb, format=source)
+        # The frame reads the array in place: from_ndarray's copy took longer than the
+        # conversion, and it held the GIL, which the thread that feeds the GPU needs.
+        frame = av.VideoFrame.from_numpy_buffer(np.ascontiguousarray(rgb), format=source)
         self.graph.push(frame)
         out = self.graph.pull()
         out.colorspace = out.color_primaries = out.color_trc = BT709

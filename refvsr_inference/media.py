@@ -5,6 +5,7 @@
 # GPU -> CPU copies of output frames. 2026-12-21: input_pixel_aspect(), and the
 # encoder is flushed on the background thread, so a cancel can interrupt it.
 # 2026-12-22: the output (VideoWriter) moved to writer.py, the same as ReCaVSR's.
+# 2026-12-31: videos are decoded with several threads.
 """Incremental RGB input, with rational frame rates."""
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from PIL import Image
 from .color import RGBDecoder
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+DECODER_THREADS = 4  # with one, reading took longer than the models at 1080p output
 
 
 def _video_stream(container):
@@ -159,7 +161,8 @@ def _decode_frames(path, max_frames, start_frame, pin_memory):
     def video():
         with av.open(str(path)) as container:
             stream = _video_stream(container)
-            stream.codec_context.thread_count = 1
+            stream.codec_context.thread_count = DECODER_THREADS
+            stream.codec_context.thread_type = "AUTO"
             to_rgb = RGBDecoder()
             for frame in container.decode(stream):
                 yield to_rgb(frame)

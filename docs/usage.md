@@ -21,7 +21,7 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | Option | Default | |
 |---|---|---|
 | `--input` | `assets/demo/input.mp4` | A video, or a directory of images in name order (then `--fps` is required). |
-| `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `ffv1` only goes into `.mkv`, AV1 into `.mp4` or `.mkv`. |
+| `--output` | (required) | `.mp4`, `.mov` or `.mkv` (*fork*: the original wrote `.mp4` only). `ffv1` and AV1 go into `.mp4` or `.mkv` only. |
 | `--height` | — | *Fork.* Output height, a multiple of 4. See [Output size](#output-size). |
 | `--overwrite` | off | Replace an existing output. |
 | `--fps` | the input's | Override the frame rate; required for image directories. |
@@ -38,12 +38,12 @@ Options marked *fork* were added in this fork; the rest are the original's.
 | `--window-size` | 16 | Wan generates a reference frame every `window-size − 1` frames; Flash produces the frames in between. |
 | `--dtype` | `bf16` | `fp16` and `fp32` are also supported (FP32 doubles the memory). |
 | `--flash-attention` | `bf16` | `int8`: Flash's local attention with INT8 queries and keys and FP16 probabilities and values (CUDA). Windows about 12% faster at 1080p and 4K output; the output changes slightly (about 54 dB PSNR against `bf16`); the GPU keeps INT8/FP16 copies of each window's condition keys and values (about 64 MB at 1080p, 256 MB at 4K output). Up to about 1440p output, it also replays Flash's frames as a CUDA graph (faster, about 0.1 GB, same output; see [Speed and memory](performance.md#flash-frames-as-a-cuda-graph)). See [Speed and memory](performance.md#int8-local-attention). |
-| `--flash-attention-range` | `full` | Area of Flash's local attention around each token, in the two keyframes and in the video frames: `full` 48×48 and 24×24 tokens (as trained), `medium` 24×24 and 16×16, `narrow` 16×16 in both (one token is 16×16 output pixels: 4×4 input pixels at 4×, 8×8 at 2×). `tile`: every 8×16 tokens share one area, 24×32 tokens in the keyframes and 16×24 in the video frames; faster than `narrow` and closer to `full` than `medium`, but it needs `--flash-attention int8` and `--flash-linear int8`. The others work with `bf16` and `int8` attention. With all four `int8` options, windows are 10% / 11% faster at 1080p with libx264, 19% / 28% with hevc_nvenc, and 21% / 25% at 4K (`medium` / `narrow`). Detail drops by about 0.4% / 2% on average; `narrow` softens very fast motion. See [Speed and memory](performance.md#smaller-attention-range-in-flash) and [Shared attention range](performance.md#shared-attention-range). |
+| `--flash-attention-range` | `full` | Area of Flash's local attention around each token, in the two keyframes and in the video frames: `full` 48×48 and 24×24 tokens (as trained), `medium` 24×24 and 16×16, `narrow` 16×16 in both (one token is 16×16 output pixels: 4×4 input pixels at 4×, 8×8 at 2×). `tile`: every 8×16 tokens share one area, 24×32 tokens in the keyframes and 16×24 in the video frames, and all of Flash behind its two encoders runs in INT8 kernels of its own: by far the fastest, and closer to `full` than `medium`. It needs `--flash-attention int8`, `--flash-linear int8` and an RTX 30 series GPU or later. The others work with `bf16` and `int8` attention. With all four `int8` options, windows are 10% / 11% faster at 1080p with libx264, 19% / 28% with hevc_nvenc, and 21% / 25% at 4K (`medium` / `narrow`). Detail drops by about 0.4% / 2% on average; `narrow` softens very fast motion. See [Speed and memory](performance.md#smaller-attention-range-in-flash) and [Shared attention range](performance.md#shared-attention-range). |
 | `--flash-overlap` | `decode` | The last frame of a window is also the first of the next. `decode`: Flash runs it again for the new window, as the original does. `reuse`: the new window continues with what Flash remembers of it, one frame less per window; the output changes very little, in the first frames of each window (47 dB PSNR in the worst frame of eight clips at `--window-size 24`, 41 dB at 16). Works with every other option. |
 | `--wan-linear` | `bf16` | `int8`: the linear layers in Wan's transformer blocks with INT8 weights (one scale per output channel) and INT8 activations (one scale per token) (CUDA). Windows about 15% faster at 1080p and 4K output (27–28% with `--flash-attention int8`); the output changes slightly (about 50 dB PSNR against `bf16`); Wan's block weights take 4.6 instead of 9.2 GiB, so more stays on the GPU and less page-locked CPU memory is needed. Loading takes about 0.5 s longer. See [Speed and memory](performance.md#int8-linear-layers-in-wan). |
 | `--flash-linear` | `bf16` | `int8`: the linear layers in Flash's transformer blocks with INT8 weights and activations, with the RMSNorms, SwiGLU and residual additions fused into the quantization and the products (CUDA). Windows about 10% faster at 1080p and 4K output (about 35% at 1080p and 42% at 4K with the other two `int8` options); the output changes slightly (about 52 dB PSNR against `bf16`). See [Speed and memory](performance.md#int8-linear-layers-in-flash). |
 | `--wan-attention` | `bf16` | `int8`: Wan's spatial self-attention with INT8 queries and keys and FP16 probabilities and values (CUDA, `--dtype` `bf16` or `fp16`). Windows about 5% faster on its own, 7–8% on top of the other three `int8` options (about 45% at 1080p, with the CUDA graph, and 47% at 4K for all four); the output changes slightly (about 54 dB PSNR against `bf16`). See [Speed and memory](performance.md#int8-spatial-attention-in-wan). |
-| `--wan-attention-range` | `full` | Area of Wan's spatial attention, 22×40 tokens (32×32 output pixels each) in the current and the last three keyframes: `full` centered on each token, as trained; `tile` one area for every 4×16 tokens (needs `--wan-attention int8`). The attention takes 41–44% less time; about 1% less detail. See [Shared attention range](performance.md#shared-attention-range). |
+| `--wan-attention-range` | `full` | Area of Wan's spatial attention, 22×40 tokens (32×32 output pixels each) in the current and the last three keyframes: `full` centered on each token, as trained; `tile`: every 8×16 tokens read the same 24×48, and each of them sees those in its own 22×40 (needs `--wan-attention int8` and an RTX 30 series GPU or later). The attention takes 57–60% less time, and the KV cache half the memory; about 1% less detail together with Flash's `tile`. See [Shared attention range](performance.md#shared-attention-range). |
 | `--seed` | 42 | |
 | `--device` | `cuda` | |
 | `--cpu-threads` | 8 | CPU threads for PyTorch. |
@@ -124,7 +124,7 @@ the same quality as its libx264; they are estimates, not measured):
 | `h264_nvenc` | `p5`, tune `hq` | CQ 19 | `yuv420p` | `yuv444p` | mp4, mov, mkv |
 | `av1_nvenc` | `p5`, tune `hq` | CQ 26 | `yuv420p10le` | `yuv420p` | mp4, mkv |
 | `libsvtav1` | `6`, tune `vq` | CRF 25 | `yuv420p10le` | `yuv420p` | mp4, mkv |
-| `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mkv |
+| `ffv1` | — | lossless | `yuv420p10le` | `yuv420p`, `yuv444p`, `yuv422p10le`, `yuv444p10le` | mp4, mkv |
 
 Tunes and built-in parameters:
 
@@ -154,10 +154,10 @@ Tunes and built-in parameters:
   per channel instead of being rounded to 8 bits, which reduces banding.
 - 10-bit H.264 NVENC needs an RTX 50 series GPU and is not offered.
 - HEVC in `.mp4` / `.mov` is tagged `hvc1` so that Apple players open it.
-- Encoding (color conversion, encoding and muxing) runs on its own thread, so a
+- Color conversion and encoding run on two threads of their own, so a
   CPU encoder works while the GPU processes the next frames. libx264 uses all
   CPU threads (the original used one).
-- A wrong combination (e.g. `ffv1` with `.mp4`, AV1 with `.mov`, an NVENC preset for x264,
+- A wrong combination (e.g. `ffv1` or AV1 with `.mov`, an NVENC preset for x264,
   `--video-quality` with FFV1), an extra parameter the encoder does not know or
   accept, and an encoder that cannot open (e.g. no NVENC GPU) fail before the
   models load.
@@ -169,7 +169,8 @@ limited range` shows the settings used.
 
 *Fork.* Wan's 30 transformer blocks hold 9.2 GiB of weights (4.6 GiB with
 `--wan-linear int8`), and their KV
-caches grow with the frame size (11.2 GiB at 4K output). Blocks can keep
+caches grow with the frame size (11.2 GiB at 4K output, half of that with
+`--wan-attention-range tile`). Blocks can keep
 their weights, and their KV caches too, in page-locked CPU memory; they are
 copied to the GPU one block at a time, the next one while the current one
 runs. The computation is the same, so the output is bit-identical; only speed
@@ -195,7 +196,8 @@ If nothing fits (output larger than about 3840×2160 on 16 GB, or other programs
 using the GPU), or the RAM is too small for the page-locked part, the run
 stops with a `MemoryError` before the models load. So it does on Windows when the
 virtual memory (RAM and page file, in which Windows counts GPU memory too) has too
-little left: about 21 GiB at 1080p and 31 GiB at 4K, and with `libsvtav1` at its
+little left: about 21 GiB at 1080p and 32 GiB at 4K (14 and 21–23 GiB with all the `int8` and `tile`
+options), and with `libsvtav1` at its
 default preset 3 GiB more at 1080p and 9 GiB more at 4K (12 GiB with presets 0–2). Numbers given by hand are
 used as given, with a warning if they may not fit.
 

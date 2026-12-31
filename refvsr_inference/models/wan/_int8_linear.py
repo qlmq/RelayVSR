@@ -1,7 +1,8 @@
 # Added in this fork (2026-12-21; Flash's layers and fused RMSNorm, SwiGLU and
 # residual, Wan's fused LayerNorm and modulation 2026-12-21; SwiGLU quantized inside
-# the product, and scales per group of columns 2026-12-24). Licensed under the Apache
-# License, Version 2.0, like the rest of RelayVSR (see LICENSE).
+# the product, and scales per group of columns 2026-12-24; sums of squares, and other
+# scales and biases, 2026-12-31). Licensed under the Apache License, Version 2.0, like
+# the rest of RelayVSR (see LICENSE).
 """INT8 linear layers (``--wan-linear int8``, ``--flash-linear int8``).
 
 Weights are quantized once per output channel and activations per token
@@ -90,14 +91,15 @@ def _matmul(
     A, B, C, A_SCALE, B_SCALE, C_SCALE, BIAS, RESIDUAL, M, N, K,
     a_row_stride, a_chunk_stride, scale_row_stride, scale_chunk_stride,
     HAS_BIAS: tl.constexpr, GELU: tl.constexpr, HAS_RESIDUAL: tl.constexpr,
-    CHUNKED: tl.constexpr, SWIGLU: tl.constexpr,
+    CHUNKED: tl.constexpr, SWIGLU: tl.constexpr, SQUARES: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GROUP: tl.constexpr,
 ):
     """C[M, N] = (A[M, K] @ B[N, K]^T) * a_scale[:, None] * b_scale + bias,
     then GELU, or + RESIDUAL[M, N].
     CHUNKED: A has a scale per row and BK columns.
     SWIGLU: B's rows alternate between gate and up; C is INT8 [M, N / 2] with a scale
-    per row and BN / 2 columns."""
+    per row and BN / 2 columns.
+    SQUARES: C_SCALE gets the sum of the squares per row and BN columns."""
     pid = tl.program_id(0)
     tiles_m = tl.cdiv(M, BM)
     tiles_n = tl.cdiv(N, BN)
@@ -155,6 +157,8 @@ def _matmul(
         if HAS_RESIDUAL:
             y += tl.load(RESIDUAL + offsets, mask=row_valid[:, None], other=0.0).to(tl.float32)
         tl.store(C + offsets, y.to(C.dtype.element_ty), mask=row_valid[:, None])
+        if SQUARES:
+            tl.store(C_SCALE + rows * tiles_n + tile_n, tl.sum(y * y, axis=1), mask=row_valid)
 
 
 class Quantized(NamedTuple):
@@ -179,12 +183,6 @@ class Chunked(NamedTuple):
     chunk_stride: int
     scale_row_stride: int
     scale_chunk_stride: int
-
-    @classmethod
-    def heads(cls, values, scales):
-        """An attention output [1, H, T, D] with scales [1, H, T], as rows of H * D."""
-        _, _, tokens, dim = values.shape
-        return cls(values, scales, tokens, dim, dim, tokens * dim, 1, tokens)
 
 
 def quantize_layer_norm(tensor, eps, factor, add):
@@ -261,9 +259,16 @@ class Int8Linear(torch.nn.Module):
         output = self.multiply(quantized, scales, dtype=hidden_states.dtype)
         return output.view(*hidden_states.shape[:-1], self.out_features)
 
-    def multiply(self, quantized, scales=None, *, dtype=torch.bfloat16, residual=None):
+    def multiply(
+        self, quantized, scales=None, *, dtype=torch.bfloat16, residual=None,
+        weight_scale=None, bias=None, squares=None,
+    ):
         """[rows, N] from quantize()'s output, or from a Chunked (``scales`` None); plus
-        ``residual`` ([..., N], contiguous) if given."""
+        ``residual`` ([..., N], contiguous) if given. ``weight_scale`` and ``bias``: instead of
+        the layer's own, e.g. times a gate. ``squares`` (FP32 [rows, N / 128]) gets the sums
+        of the squares of 128 outputs each."""
+        weight_scale = self.weight_scale if weight_scale is None else weight_scale
+        bias = self.bias if bias is None else bias
         config = _config(self.in_features)
         chunked = isinstance(quantized, Chunked)
         if chunked:
@@ -283,13 +288,14 @@ class Int8Linear(torch.nn.Module):
             grid = (triton.cdiv(rows, block_m) * (self.out_features // block_n),)
             with torch.cuda.device(quantized.device):
                 _matmul[grid](
-                    quantized, self.weight, output, scales, self.weight_scale, scales,
-                    self.weight_scale if self.bias is None else self.bias,
+                    quantized, self.weight, output, scales, weight_scale,
+                    scales if squares is None else squares,
+                    weight_scale if bias is None else bias,
                     output if residual is None else residual,
                     rows, self.out_features, self.in_features, *strides,
-                    HAS_BIAS=self.bias is not None, GELU=self.gelu,
+                    HAS_BIAS=bias is not None, GELU=self.gelu,
                     HAS_RESIDUAL=residual is not None, CHUNKED=chunked, SWIGLU=False,
-                    BM=block_m, BN=block_n, BK=block_k, GROUP=_GROUP,
+                    SQUARES=squares is not None, BM=block_m, BN=block_n, BK=block_k, GROUP=_GROUP,
                     num_warps=warps, num_stages=stages,
                 )
         return output
@@ -329,6 +335,7 @@ class Int8SwiGLU(torch.nn.Module):
                 self.weight_scale, output,
                 rows, 2 * self.hidden_features, self.in_features, self.in_features, 0, 0, 0,
                 HAS_BIAS=False, GELU=False, HAS_RESIDUAL=False, CHUNKED=False, SWIGLU=True,
+                SQUARES=False,
                 BM=block_m, BN=block_n, BK=block_k, GROUP=_GROUP,
                 num_warps=warps, num_stages=stages,
             )

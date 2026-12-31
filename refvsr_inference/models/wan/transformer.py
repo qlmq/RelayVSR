@@ -8,6 +8,9 @@
 # lq_proj reads the native LR frame.
 # 2026-12-24: contiguous tokens for the fused kernels (same values); optional spatial
 # attention with one window per query tile (use_tile_attention).
+# 2026-12-31: that tile attention in CUDA C kernels, with an INT8 KV cache and, for INT8
+# linear layers, the rest of a block fused around it (_tile_kernels.py). The temporal rows of
+# the rotary table are taken without waiting for the GPU (same values).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,6 +28,7 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -59,6 +63,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention as _flex_attention,
 )
 
+from refvsr_inference.models.wan._tile_kernels import TileKernels
 from refvsr_inference.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
@@ -105,12 +110,27 @@ class WanSelfAttentionKVCache:
         self.next_frame += 1
         return self.key_value
 
+    def planes(self, size: int, device: torch.device, frame_index: int) -> list[torch.Tensor]:
+        """With tile attention, instead of update(): the KV planes (TileKernels) of ``size``
+        bytes, the one to fill for this frame first, then those of the frames before it."""
+        if frame_index != self.next_frame:
+            raise ValueError("Streaming KV cache requires consecutive frame indices.")
+        if self._storage is None:
+            self.tokens_per_frame = size
+            storage = torch.empty((1, self.window_size * size), dtype=torch.uint8, device=device)
+            self._storage = (storage,)
+        planes = self._storage[0].view(self.window_size, -1)
+        self.next_frame += 1
+        ages = range(min(frame_index + 1, self.window_size))
+        return [planes[(frame_index - age) % self.window_size] for age in ages]
+
 
 @dataclass(frozen=True)
 class WanStreamingRotaryEmbedding:
-    query: tuple[torch.Tensor, torch.Tensor]
-    key: tuple[torch.Tensor, torch.Tensor]
+    query: tuple[torch.Tensor, torch.Tensor] | None
+    key: tuple[torch.Tensor, torch.Tensor] | None
     frame_index: int
+    tiles: TileKernels | None = None  # with tile attention, instead of the two tables
 
 
 @dataclass
@@ -118,6 +138,7 @@ class WanCrossAttentionKVCache:
     """Projected text keys and values shared by all matching streaming samples."""
 
     key_value: tuple[torch.Tensor, torch.Tensor] | None = None
+    terms: SimpleNamespace | None = None  # WanTransformerBlock._fixed_terms, with tile attention
 
 
 @dataclass
@@ -197,6 +218,20 @@ class WanAttnProcessor:
         self_attn_cache: WanSelfAttentionKVCache | None = None,
         cross_attn_cache: WanCrossAttentionKVCache | None = None,
     ) -> torch.Tensor:
+        if attn.tile_attention and self_attn_cache is not None:
+            # With INT8 linear layers WanTransformerBlock._forward_tiles does this and more.
+            projections = torch.cat(_get_qkv_projections(attn, hidden_states, None), dim=-1)
+            projections = projections.flatten(0, 1).to(torch.bfloat16)
+            heads = projections.float().unflatten(-1, (3 * attn.heads, -1))
+            torch.linalg.vecdot(heads, heads, out=rotary_emb.tiles.squares)
+            output = rotary_emb.tiles(
+                projections,
+                self_attn_cache,
+                *(norm.weight.float() for norm in (attn.norm_q, attn.norm_k)),
+            )
+            values = output.values.unflatten(1, (attn.heads, -1)).float()
+            values = (values * output.scales[:, :, None]).view(hidden_states.shape)
+            return attn.to_out[1](attn.to_out[0](values.type_as(hidden_states)))
         if cross_attn_cache is None:
             query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
             key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
@@ -224,7 +259,7 @@ class WanAttnProcessor:
                 raise ValueError("Streaming cache requires separate Q/K rotary positions.")
             if attn.int8_attention and isinstance(block_mask, SpatialAttentionSpec):
                 hidden_states = _int8_spatial_attention(
-                    query, key, value, self_attn_cache, rotary_emb, block_mask, attn.tile_attention
+                    query, key, value, self_attn_cache, rotary_emb, block_mask
                 )
                 hidden_states = hidden_states.flatten(2, 3)
                 return attn.to_out[1](attn.to_out[0](hidden_states))
@@ -262,16 +297,16 @@ class WanAttnProcessor:
         return hidden_states
 
 
-def _int8_spatial_attention(query, key, value, cache, rotary_emb, spec, tiles):
+def _int8_spatial_attention(query, key, value, cache, rotary_emb, spec):
     """Streaming spatial attention with INT8 Q/K and FP16 P/V: the cache keeps
     V in FP16; Q and the cached K are rotated and quantized in one kernel."""
     from ._rope_triton import rotate_quantize, supported
-    from .spatial_attention import spatial_attention_int8, tile_attention_int8
+    from .spatial_attention import spatial_attention_int8
 
     key, value = cache.update(key, value.to(torch.float16), rotary_emb.frame_index)
     if not (supported(query, *rotary_emb.query) and supported(key, *rotary_emb.key)):
         raise ValueError("INT8 Wan attention requires CUDA inference in BF16 or FP16.")
-    return (tile_attention_int8 if tiles else spatial_attention_int8)(
+    return spatial_attention_int8(
         *rotate_quantize(query, *rotary_emb.query),
         *rotate_quantize(key, *rotary_emb.key),
         value,
@@ -635,12 +670,15 @@ class WanRotaryPosEmbed(nn.Module):
         freqs_cos = self.freqs_cos.split(split_sizes, dim=1)
         freqs_sin = self.freqs_sin.split(split_sizes, dim=1)
 
-        temporal_slice = torch.tensor(positions, device=self.freqs_cos.device)
-        freqs_cos_f = freqs_cos[0][temporal_slice].view(ppf, 1, 1, -1).expand(ppf, pph, ppw, -1)
+        def temporal(table):  # not by a tensor of indices: its upload would wait for the GPU
+            rows = torch.cat([table[position : position + 1] for position in positions])
+            return rows.view(ppf, 1, 1, -1).expand(ppf, pph, ppw, -1)
+
+        freqs_cos_f = temporal(freqs_cos[0])
         freqs_cos_h = freqs_cos[1][:pph].view(1, pph, 1, -1).expand(ppf, pph, ppw, -1)
         freqs_cos_w = freqs_cos[2][:ppw].view(1, 1, ppw, -1).expand(ppf, pph, ppw, -1)
 
-        freqs_sin_f = freqs_sin[0][temporal_slice].view(ppf, 1, 1, -1).expand(ppf, pph, ppw, -1)
+        freqs_sin_f = temporal(freqs_sin[0])
         freqs_sin_h = freqs_sin[1][:pph].view(1, pph, 1, -1).expand(ppf, pph, ppw, -1)
         freqs_sin_w = freqs_sin[2][:ppw].view(1, 1, ppw, -1).expand(ppf, pph, ppw, -1)
 
@@ -732,6 +770,55 @@ class WanTransformerBlock(nn.Module):
             return add_gated(hidden_states, output, gate)
         return (hidden_states.float() + output.float() * gate).type_as(hidden_states)
 
+    def _fixed_terms(self, temb, prompt):
+        """What _forward_tiles needs besides the INT8 weights, for the fixed conditioning
+        ``temb``: factor and shift of the LayerNorms, and the gates as part of the scales and
+        biases of the layers before them; and of the fixed ``prompt`` (its key and value)."""
+
+        def gated(layer, gate):
+            return {"weight_scale": layer.weight_scale * gate, "bias": layer.bias.float() * gate}
+
+        def own(norm):
+            return norm.weight.to(torch.float32, copy=True)
+
+        terms = (self.scale_shift_table.unsqueeze(0) + temb.float()).view(6, -1)
+        shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = terms
+        attention, norm = self.attn1, self.norm2
+        return SimpleNamespace(
+            norm1=(self.norm1.eps, 1 + scale, shift),
+            query_norm=own(attention.norm_q),
+            key_norm=own(attention.norm_k),
+            out1=gated(attention.to_out[0], gate),
+            norm2=(norm.eps, own(norm), norm.bias.to(torch.float32, copy=True)),
+            prompt=TileKernels.cross_terms(*(part[0] for part in prompt), self.attn2.norm_q.weight),
+            norm3=(self.norm3.eps, 1 + ffn_scale, ffn_shift),
+            out3=gated(self.ffn.net[2], ffn_gate),
+        )
+
+    def _forward_tiles(self, hidden_states, tiles, self_attn_cache, cross_attn_cache):
+        """forward() of a streaming frame with INT8 linear layers and tile attention: the
+        modulations, gates and residuals are part of the products around them."""
+        from ._int8_linear import quantize
+
+        terms, attention, cross = cross_attn_cache.terms, self.attn1, self.attn2
+        x, dtype = hidden_states.flatten(0, 1), hidden_states.dtype
+        projections = attention.to_qkv.multiply(
+            *quantize(x, layer_norm=terms.norm1), squares=tiles.squares
+        )
+        output = tiles(projections, self_attn_cache, terms.query_norm, terms.key_norm)
+        x = attention.to_out[0].multiply(output, dtype=dtype, residual=x, **terms.out1)
+
+        query = cross.to_q.multiply(
+            *quantize(x, layer_norm=terms.norm2), squares=tiles.query_squares
+        )
+        output = tiles.cross(query, terms.prompt)
+        x = cross.to_out[0].multiply(output, dtype=dtype, residual=x)
+
+        expand, _, contract = self.ffn.net
+        hidden = expand.multiply(*quantize(x, layer_norm=terms.norm3))
+        x = contract.multiply(*quantize(hidden), dtype=dtype, residual=x, **terms.out3)
+        return x.view(hidden_states.shape)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -750,7 +837,17 @@ class WanTransformerBlock(nn.Module):
                 encoder_hidden_states,
                 cross_attn_cache,
             )
+            if self.int8_linear and self.attn1.tile_attention:
+                cross_attn_cache.terms = self._fixed_terms(temb, cross_attn_cache.key_value)
+                cross_attn_cache.key_value = None  # 6 MB a block
             return hidden_states
+
+        if cross_attn_cache is not None and cross_attn_cache.terms is not None:
+            if hidden_states.shape[0] != 1:
+                raise ValueError("Wan's tile attention takes one video at a time.")
+            return self._forward_tiles(
+                hidden_states, rotary_emb.tiles, self_attn_cache, cross_attn_cache
+            )
 
         assert temb.ndim == 4
         # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
@@ -975,6 +1072,7 @@ class WanTransformer3DModel(
 
         self.gradient_checkpointing = False
         self._block_causal_mask_cache: dict[tuple, BlockMask] = {}
+        self._tiles: TileKernels | None = None
 
     @property
     def temporal_context_frames(self) -> int:
@@ -1179,12 +1277,20 @@ class WanTransformer3DModel(
             block.attn1.tile_attention = False
 
     def use_tile_attention(self) -> None:
-        """After use_int8_attention: one spatial window per tile of 4 x 16 queries instead
-        of one per query (1.7 to 1.8 times as fast)."""
+        """After use_int8_attention: tiles of 8 x 16 queries share the keys they read
+        (_tile_kernels.py), and the KV cache is INT8 as well. Set it before a stream starts."""
         if not all(block.attn1.int8_attention for block in self.blocks):
             raise ValueError("Wan's tile attention needs its INT8 attention.")
+        if not TileKernels.supports(self):
+            raise ValueError("Wan's tile attention does not fit this model.")
         for block in self.blocks:
             block.attn1.tile_attention = True
+
+    def _tile_kernels(self, height, width, device) -> TileKernels:
+        tiles = self._tiles
+        if tiles is None or (tiles.grid, tiles.device) != ((height, width), device):
+            self._tiles = tiles = TileKernels(height, width, self.config.eps, device)
+        return tiles
 
     def build_lq_proj(self):
         from .lq_proj import LQ4xProj
@@ -1396,17 +1502,21 @@ class WanTransformer3DModel(
             origin = max(0, frame - training_frames + 1)
             # Physical slots are stable; RoPE follows the true frame occupying each slot.
             frame_ids = tuple(frame - ((frame - slot) % window) for slot in range(valid_frames))
-            rotary_emb = WanStreamingRotaryEmbedding(
-                query=self.rope.for_positions(
-                    post_patch_height, post_patch_width, (frame - origin,)
-                ),
-                key=self.rope.for_positions(
-                    post_patch_height,
-                    post_patch_width,
-                    tuple(index - origin for index in frame_ids),
-                ),
-                frame_index=frame,
-            )
+            if self.blocks[0].attn1.tile_attention:
+                tiles = self._tile_kernels(post_patch_height, post_patch_width, hidden_states.device)
+                rotary_emb = WanStreamingRotaryEmbedding(None, None, frame, tiles.start(frame))
+            else:
+                rotary_emb = WanStreamingRotaryEmbedding(
+                    query=self.rope.for_positions(
+                        post_patch_height, post_patch_width, (frame - origin,)
+                    ),
+                    key=self.rope.for_positions(
+                        post_patch_height,
+                        post_patch_width,
+                        tuple(index - origin for index in frame_ids),
+                    ),
+                    frame_index=frame,
+                )
         else:
             rotary_emb = self.rope(hidden_states)
 
@@ -1429,7 +1539,11 @@ class WanTransformer3DModel(
                 frame_width=post_patch_width,
             )
 
-        if streaming_state is not None and self.spatial_window is not None:
+        if (
+            streaming_state is not None
+            and self.spatial_window is not None
+            and rotary_emb.tiles is None
+        ):
             wh, ww = self.spatial_window
             if wh < post_patch_height or ww < post_patch_width:
                 spec = SpatialAttentionSpec(

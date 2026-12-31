@@ -17,6 +17,9 @@
 # are the same files as ReCaVSR's.
 # 2026-12-24: --flash-attention-range tile, --wan-attention-range and --flash-overlap;
 # a longer queue in front of the encoder.
+# 2026-12-31: both tile options run in CUDA C kernels (refvsr_inference/kernels), with
+# half the KV cache; a whole window of input is decoded ahead; the check of virtual
+# memory counts the waiting frames at the output's size, not the input's.
 """Run with `python inference.py` after installing the project environment."""
 
 import argparse
@@ -111,8 +114,9 @@ def parse_args():
         help="Area of Flash's local attention around each token: full (default, as trained: "
         "48x48 tokens in the keyframes, 24x24 in the video frames), medium (24x24 and 16x16), "
         "narrow (16x16 in both) or tile (8x16 tokens share the area around them, 24x32 and "
-        "16x24; needs --flash-attention int8 and --flash-linear int8). Smaller is faster and "
-        "changes the output slightly; tile is the fastest and closer to full than medium",
+        "16x24, and Flash runs in INT8 kernels from end to end; needs --flash-attention int8 "
+        "and --flash-linear int8). Smaller is faster and changes the output slightly; tile is "
+        "the fastest and closer to full than medium",
     )
     parser.add_argument(
         "--flash-overlap", choices=["decode", "reuse"], default="decode",
@@ -140,8 +144,9 @@ def parse_args():
     parser.add_argument(
         "--wan-attention-range", choices=["full", "tile"], default="full",
         help="Area of Wan's spatial attention, 22x40 tokens in the current and the last three "
-        "keyframes: around each token (full, default, as trained) or one for every 4x16 tokens "
-        "(tile, needs --wan-attention int8: faster keyframes, the output changes slightly)",
+        "keyframes: around each token (full, default, as trained), or tile: 8x16 tokens read "
+        "the same 24x48, of which each sees those in its own 22x40 (needs --wan-attention int8; "
+        "faster keyframes and half the KV cache, the output changes slightly)",
     )
     parser.add_argument(
         "--progress-json", action="store_true",
@@ -156,9 +161,10 @@ def parse_args():
 WEIGHTS = Path(__file__).resolve().parent / "weights"
 # --flash-attention-range: tokens per side in the (keyframes, video frames).
 FLASH_ATTENTION_WINDOWS = {
-    "full": (48, 24), "medium": (24, 16), "narrow": (16, 16), "tile": (48, 24)
+    "full": (48, 24), "medium": (24, 16), "narrow": (16, 16), "tile": None  # its own kernels
 }
 ENCODER_QUEUE = 12  # finished frames waiting for the encoder, in pinned memory
+DECODED_BYTES = 256 * 1024**2  # of input decoded ahead, also in pinned memory
 
 
 def offload_count(value):
@@ -222,6 +228,12 @@ def require_checkpoints(paths, purpose=""):
         raise FileNotFoundError(f"RelayVSR checkpoint not found{purpose}: {', '.join(missing)}")
 
 
+def frames_ahead(args, size):
+    """How many input frames to decode ahead: the next window, which starts with its last
+    frame, unless large frames would take much memory."""
+    return max(8, min(args.window_size, DECODED_BYTES // (3 * size[0] * size[1])))
+
+
 def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     """(Wan blocks streamed from CPU memory, of those with their KV cache),
     chosen from the size the models see (``lr_size``; ``size`` is the input's)
@@ -232,6 +244,7 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     from refvsr_inference.checkpoints import wan_memory_profile
     from refvsr_inference.models.flash._frame_graph import FrameGraph
     from refvsr_inference.models.flash.model import FlashVSRConditionNet
+    from refvsr_inference.models.wan._tile_kernels import TileKernels
     from refvsr_inference.runtime.offload import (
         GIB,
         MARGIN,
@@ -268,13 +281,19 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         latent = 16 // scale  # LR pixels per Flash token
         flash_tokens = -(-height // latent) * -(-width // latent)
         other += FlashVSRConditionNet.int8_attention_bytes(profile["flash_variant"], flash_tokens)
-        other += FrameGraph.memory_bytes(flash_tokens)
+        if args.flash_attention_range != "tile":
+            other += FrameGraph.memory_bytes(flash_tokens)
     if args.flash_linear == "int8":
         other += profile["flash_bytes"] // 2  # INT8 copies of (most of) Flash's weights
+    if args.wan_attention_range == "tile":
+        grid = -(-height // stride), -(-width // stride)
+        kv_block_bytes = profile["context_frames"] * TileKernels.plane_bytes(*grid)
+    else:
+        kv_block_bytes = profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width, stride)
     sizes = dict(
         height=height, width=width, blocks=profile["blocks"],
         block_bytes=profile["block_bytes"], other_bytes=other,
-        kv_block_bytes=profile["kv_bytes_per_token"] * wan_tokens_per_frame(height, width, stride),
+        kv_block_bytes=kv_block_bytes,
         dtype_bytes=torch.empty((), dtype=dtype).element_size(), free_bytes=free,
         reserve_bytes=reserve, streamed_blocks=given_blocks, streamed_kv=given_kv,
         stride=stride,
@@ -308,7 +327,8 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         )
     commit = available_commit()
     needed = plan.pinned + min(1.1 * plan.peak, free) + reserve + encoding + PROCESS_MEMORY
-    needed += ENCODER_QUEUE * 6 * size[0] * size[1]  # up to 16-bit RGB
+    needed += ENCODER_QUEUE * 6 * scale * height * scale * width  # up to 16-bit RGB
+    needed += frames_ahead(args, size) * 3 * size[0] * size[1]
     if commit is not None and needed > commit:
         raise MemoryError(
             f"This run needs about {needed / GIB:.0f} GiB of virtual memory (RAM and page file; "
@@ -319,6 +339,22 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
         sys.stderr.write("Warning: the given offload counts may not fit in GPU memory.\n")
         sys.stderr.flush()
     return plan.streamed_blocks, plan.streamed_kv
+
+
+def finished_rgb(chw, high_bit_depth):
+    """A model output [3, H, W] in [-1, 1] as RGB [H, W, 3] in uint8 or uint16."""
+    import torch
+
+    # HWC from the start: the first operation reads the CHW output and writes HWC, the
+    # same values as converting first and transposing after, without a separate copy.
+    if high_bit_depth:
+        # 16-bit RGB, so the 10-bit encode is not limited to 8-bit steps.
+        rgb = chw.new_empty(chw.shape[1:] + (3,), dtype=torch.float32)
+        rgb.copy_(chw.permute(1, 2, 0)).add_(1).mul_(RGB48_WHITE / 2)
+        return rgb.round_().clamp_(0, RGB48_WHITE).to(torch.uint16)
+    rgb = chw.new_empty(chw.shape[1:] + (3,))
+    torch.add(chw.permute(1, 2, 0), 1, out=rgb)
+    return rgb.mul_(127.5).clamp_(0, 255).to(torch.uint8)
 
 
 def main(args):
@@ -383,6 +419,8 @@ def main(args):
         total_frames=total, total_exact=exact,
     )
     device = torch.device(args.device)
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device)  # where the kernels of refvsr_inference/kernels run
     if device.type != "cuda" and "int8" in (args.wan_linear, args.flash_linear, args.wan_attention):
         raise ValueError("The --wan-* int8 and --flash-linear int8 options need a CUDA device.")
     if args.wan_attention == "int8" and args.dtype == "fp32":
@@ -396,6 +434,10 @@ def main(args):
             "--flash-attention-range tile needs --flash-attention int8, --flash-linear int8 "
             "and --dtype bf16 or fp16."
         )
+    if "tile" in (args.wan_attention_range, args.flash_attention_range) and (
+        torch.cuda.get_device_capability(device) < (8, 0)
+    ):
+        raise ValueError("The tile attention ranges need a GPU of the RTX 30 series or later.")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     streamed_blocks, streamed_kv = plan_wan_offload(
         args, scale, size, lr_size, device, dtype, encoder
@@ -405,17 +447,17 @@ def main(args):
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
         wan_linear=args.wan_linear,
     )
-    if args.flash_attention_range in ("medium", "narrow"):
-        condition, video = FLASH_ATTENTION_WINDOWS[args.flash_attention_range]
-        flash.use_attention_windows(condition=condition, video=video)
-    if args.flash_attention == "int8":
-        flash.use_int8_attention()
-    if args.flash_linear == "int8":
-        flash.use_int8_linear()
-    if args.flash_attention_range == "tile":
-        flash.use_tile_attention()
-    if args.flash_attention == "int8":
-        flash.use_frame_graph()  # after the other options: it records their kernels
+    if args.flash_attention_range == "tile":  # INT8 throughout, up to the finished frame
+        flash.use_tile_attention(deep=encoder.high_bit_depth)
+    else:
+        if args.flash_attention_range != "full":
+            condition, video = FLASH_ATTENTION_WINDOWS[args.flash_attention_range]
+            flash.use_attention_windows(condition=condition, video=video)
+        if args.flash_linear == "int8":
+            flash.use_int8_linear()
+        if args.flash_attention == "int8":
+            flash.use_int8_attention()
+            flash.use_frame_graph()  # after the other options: it records their kernels
     if args.wan_attention == "int8":
         wan.use_int8_attention()
     if args.wan_attention_range == "tile":
@@ -446,11 +488,11 @@ def main(args):
         lr_size=lr_size,
         reuse_history=args.flash_overlap == "reuse",
     )
-    # Decoding ahead into page-locked memory keeps the GPU from waiting for
-    # the next input frame and makes its upload asynchronous.
+    # Decoding ahead into page-locked memory keeps the GPU from waiting for input and
+    # makes its upload asynchronous.
     frames = iter_frames(
         args.input, max_frames=args.max_frames, start_frame=args.start_frame,
-        pin_memory=device.type == "cuda", prefetch=8,
+        pin_memory=device.type == "cuda", prefetch=frames_ahead(args, size),
     )
     packets = (InputFrame(i, rgb, source_time=i / float(fps)) for i, rgb in enumerate(frames))
     if device.type == "cuda":
@@ -465,19 +507,9 @@ def main(args):
             emit_progress(emit, "temporary", path=str(writer.temporary))
             window, window_frames, window_started = 0, 0, time.perf_counter()
             for result in stream.frames(packets):
-                # HWC from the start: the first operation reads the CHW output
-                # and writes HWC, the same values as converting first and
-                # transposing after, without a separate transposing copy.
-                chw = result.rgb[0]
-                if encoder.high_bit_depth:
-                    # 16-bit RGB, so the 10-bit encode is not limited to 8-bit steps.
-                    rgb = chw.new_empty(chw.shape[1:] + (3,), dtype=torch.float32)
-                    rgb.copy_(chw.permute(1, 2, 0)).add_(1).mul_(RGB48_WHITE / 2)
-                    rgb = rgb.round_().clamp_(0, RGB48_WHITE).to(torch.uint16)
-                else:
-                    rgb = chw.new_empty(chw.shape[1:] + (3,))
-                    torch.add(chw.permute(1, 2, 0), 1, out=rgb)
-                    rgb = rgb.mul_(127.5).clamp_(0, 255).to(torch.uint8)
+                rgb = result.rgb
+                if rgb.is_floating_point():
+                    rgb = finished_rgb(rgb[0], encoder.high_bit_depth)
                 # A CUDA tensor: the writer copies it off the GPU without waiting.
                 writer.write(rgb)
                 window_frames += 1

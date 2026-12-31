@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-31): the scheduler is set up once instead of for every
+# keyframe, which made the CPU wait for the GPU to finish all its work (same values).
 """Single-step Wan latent sampling used by collaborative inference."""
 
 from __future__ import annotations
@@ -95,6 +97,7 @@ class WanVSRPipeline:
             resolved_scheduler_config["shift"] = self.sampling.shift
         self._scheduler = FlowMatchEulerDiscreteScheduler.from_config(resolved_scheduler_config)
         self._streaming_conditioning_cache: Any | None = None
+        self._streaming_step: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @torch.no_grad()
     def prepare_streaming(
@@ -240,10 +243,13 @@ class WanVSRPipeline:
         device: torch.device,
         compute_dtype: torch.dtype,
     ) -> torch.Tensor:
-        timesteps = self._set_timesteps(device)
-        if len(timesteps) != 1:
-            raise ValueError("streaming requires exactly one resolved scheduler timestep.")
-        timestep = timesteps[0]
+        if self._streaming_step is None:
+            timesteps = self._set_timesteps(device)
+            if len(timesteps) != 1:
+                raise ValueError("streaming requires exactly one resolved scheduler timestep.")
+            sigma, next_sigma = self._scheduler.sigmas
+            self._streaming_step = timesteps[0], next_sigma - sigma
+        timestep, sigma_step = self._streaming_step
         timestep_batch = (
             timestep.detach()
             .to(device=device, dtype=torch.float32)
@@ -266,13 +272,8 @@ class WanVSRPipeline:
             ),
             streaming_state=streaming_state.model_state,
         )
-        frame_latents = self._scheduler.step(
-            model_pred.float(),
-            timestep,
-            frame_latents,
-            return_dict=False,
-        )[0]
-        return frame_latents
+        # The scheduler's Euler step.
+        return frame_latents + sigma_step * model_pred.float()
 
     def _set_timesteps(self, device: torch.device) -> torch.Tensor:
         if self.sampling.timesteps is not None:

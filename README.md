@@ -48,8 +48,10 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   while the output changes slightly (about 48 dB PSNR against the default).
 - **Optional shared attention range:** with INT8, `--flash-attention-range tile`,
   `--wan-attention-range tile` and `--flash-overlap reuse` let neighboring tokens
-  share the area they attend to: about 1% less detail for much shorter windows.
-  With `--window-size 24` and NVENC, 1080p takes 16 ms and 4K 58 ms per frame.
+  share the area they attend to, in CUDA C kernels written for it: about 1% less detail
+  for a fraction of the time, and half the KV cache. With `--window-size 24` and NVENC,
+  1080p takes 11 ms (92 fps) and 4K 39 ms (25 fps) per frame on an RTX 4070 Ti Super, where
+  the encoder is almost the limit.
   (`medium` and `narrow` are smaller ranges per token; they also work without INT8.)
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
@@ -67,9 +69,11 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
 
 - Windows 11 (developed and measured there) or Linux, as in the original
 - NVIDIA GPU with 16 GB of VRAM for 4K output (1080p output fits almost
-  entirely on the GPU) and a driver that supports CUDA 13.2
+  entirely on the GPU) and a driver that supports CUDA 13.2. The `tile` attention
+  ranges need an RTX 30 series GPU or later
 - 32 GB of RAM or more for 4K output (up to 15 GiB of it page-locked), and on
-  Windows about 31 GiB of free virtual memory (RAM + page file)
+  Windows about 32 GiB of free virtual memory (RAM + page file); with all the INT8 and
+  `tile` options about 23 GiB
 - [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13
 
 See [Installation](docs/installation.md) for details.

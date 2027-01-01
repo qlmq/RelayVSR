@@ -1,7 +1,7 @@
 // Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
 // like the rest of RelayVSR (see LICENSE).
 
-// Flash's pixel head (layouts: flash.cu): INT8 products from the rows to the FEATURES (with SiLU) and to
+// Flash's pixel head (layouts: flash_rows.cu): INT8 products from the rows to the FEATURES (with SiLU) and to
 // the pixels, which are added to the enlarged input frame and written as finished RGB.
 
 // OUT [count][16 chunks][2][32 lanes] with a scale for each token and chunk, 64 features.

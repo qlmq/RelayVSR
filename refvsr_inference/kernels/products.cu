@@ -87,15 +87,3 @@ template <int CHUNKS, int OUTPUTS> INLINE void sum_chunks(float (&total)[OUTPUTS
         }
     }
 }
-
-// The registers of the next product's A, from 64 outputs v[n][2 h + e] and 127 / their largest one.
-template <class Rows> INLINE void store_rows(uint4* out, const Rows& v, int from, const float* by) {
-    UNROLL for (int p = 0; p < 2; ++p) {
-        unsigned w[4];
-        UNROLL for (int i = 0; i < 4; ++i) {
-            const int h = i % 2, n = from + 4 * p + i / 2 * 2;
-            w[i] = bytes4(rounded(v[n][2 * h], by[h]), rounded(v[n][2 * h + 1], by[h]), rounded(v[n + 1][2 * h], by[h]), rounded(v[n + 1][2 * h + 1], by[h]));
-        }
-        out[p * 32] = make_uint4(w[0], w[1], w[2], w[3]);
-    }
-}

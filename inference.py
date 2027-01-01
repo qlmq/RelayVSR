@@ -20,7 +20,8 @@
 # 2026-12-31: both tile options run in CUDA C kernels (refvsr_inference/kernels), with
 # half the KV cache; a whole window of input is decoded ahead; the check of virtual
 # memory counts the waiting frames at the output's size, not the input's; the plan for
-# Wan leaves out the GPU memory that other programs use.
+# Wan leaves out the GPU memory that other programs use. 2027-01-02: loading no longer
+# holds the checkpoints in RAM; --wan-attention-range tile also needs --wan-linear int8.
 """Run with `python inference.py` after installing the project environment."""
 
 import argparse
@@ -114,10 +115,10 @@ def parse_args():
         "--flash-attention-range", choices=list(FLASH_ATTENTION_WINDOWS), default="full",
         help="Area of Flash's local attention around each token: full (default, as trained: "
         "48x48 tokens in the keyframes, 24x24 in the video frames), medium (24x24 and 16x16), "
-        "narrow (16x16 in both) or tile (8x16 tokens share the area around them, 24x32 and "
-        "16x24, and Flash runs in INT8 kernels from end to end; needs --flash-attention int8 "
-        "and --flash-linear int8). Smaller is faster and changes the output slightly; tile is "
-        "the fastest and closer to full than medium",
+        "narrow (16x16 in both) or tile (8x16 tokens share an area around them, in each layer as "
+        "large as it needs, and Flash runs in INT8 kernels from end to end; needs "
+        "--flash-attention int8 and --flash-linear int8). Smaller is faster and changes the "
+        "output slightly; tile is the fastest and closer to full than medium",
     )
     parser.add_argument(
         "--flash-overlap", choices=["decode", "reuse"], default="decode",
@@ -145,9 +146,11 @@ def parse_args():
     parser.add_argument(
         "--wan-attention-range", choices=["full", "tile"], default="full",
         help="Area of Wan's spatial attention, 22x40 tokens in the current and the last three "
-        "keyframes: around each token (full, default, as trained), or tile: 8x16 tokens read "
-        "the same 24x48, of which each sees those in its own 22x40 (needs --wan-attention int8; "
-        "faster keyframes and half the KV cache, the output changes slightly)",
+        "keyframes: around each token (full, default, as trained), or tile: 8x16 tokens share "
+        "what they read, everything in their 22x40 of the current keyframe and only the nearest "
+        "of the earlier ones, and Wan's blocks run in INT8 kernels from end to end (needs "
+        "--wan-attention int8 and --wan-linear int8; faster keyframes and half the KV cache, "
+        "the output changes slightly)",
     )
     parser.add_argument(
         "--progress-json", action="store_true",
@@ -164,6 +167,7 @@ WEIGHTS = Path(__file__).resolve().parent / "weights"
 FLASH_ATTENTION_WINDOWS = {
     "full": (48, 24), "medium": (24, 16), "narrow": (16, 16), "tile": None  # its own kernels
 }
+TIMESTEP = 1000  # of Wan's single step
 ENCODER_QUEUE = 12  # finished frames waiting for the encoder, in pinned memory
 DECODED_BYTES = 256 * 1024**2  # of input decoded ahead, also in pinned memory
 
@@ -266,7 +270,8 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
             raise ValueError("--wan-offload-blocks / --wan-offload-kv need a CUDA device.")
         return 0, 0
     profile = wan_memory_profile(
-        args.wan_checkpoint, args.flash_checkpoint, dtype, wan_linear=args.wan_linear
+        args.wan_checkpoint, args.flash_checkpoint, dtype, wan_linear=args.wan_linear,
+        wan_fused=args.wan_attention_range == "tile",
     )
     height, width = lr_size
     stride = 32 // scale  # LR pixels per Wan token
@@ -302,14 +307,6 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
     available = psutil.virtual_memory().available
     encoding = encoder.cpu_memory(scale * height, scale * width)
 
-    def ram_needed(plan):
-        # Loading holds the whole checkpoint in RAM while the streamed part is
-        # copied to pinned memory; the KV caches are pinned at the first frame.
-        # The encoder opens after that.
-        if not plan.pinned:
-            return encoding
-        return plan.pinned + max(profile["checkpoint_bytes"], encoding)
-
     # With room for other programs to grow, without it, and last by paging their memory out.
     rooms = [(free, ROOMY_MARGIN), (free, MARGIN), (limit, MARGIN)]
     if None not in (given_blocks, given_kv):
@@ -321,10 +318,10 @@ def plan_wan_offload(args, scale, size, lr_size, device, dtype, encoder):
             if (room, margin) == rooms[-1]:
                 raise
             continue
-        if ram_needed(plan) + 2 * GIB <= available:
+        if plan.pinned + encoding + 2 * GIB <= available:
             break
     print_line(f"Memory: {plan.describe()}")
-    needed = ram_needed(plan)
+    needed = plan.pinned + encoding
     if needed and needed + 2 * GIB > available:
         raise MemoryError(
             f"{'Streaming Wan from CPU memory' if plan.pinned else encoder.codec} needs about "
@@ -439,8 +436,8 @@ def main(args):
         raise ValueError("The --wan-* int8 and --flash-linear int8 options need a CUDA device.")
     if args.wan_attention == "int8" and args.dtype == "fp32":
         raise ValueError("--wan-attention int8 needs --dtype bf16 or fp16.")
-    if args.wan_attention_range == "tile" and args.wan_attention != "int8":
-        raise ValueError("--wan-attention-range tile needs --wan-attention int8.")
+    if args.wan_attention_range == "tile" and "bf16" in (args.wan_attention, args.wan_linear):
+        raise ValueError("--wan-attention-range tile needs --wan-attention int8 and --wan-linear int8.")
     if args.flash_attention_range == "tile" and (
         "bf16" in (args.flash_attention, args.flash_linear) or args.dtype == "fp32"
     ):
@@ -460,6 +457,7 @@ def main(args):
         args.wan_checkpoint, args.flash_checkpoint, device=device, dtype=dtype,
         wan_streamed_blocks=streamed_blocks, wan_streamed_kv=streamed_kv,
         wan_linear=args.wan_linear,
+        wan_fused_for=TIMESTEP if args.wan_attention_range == "tile" else None,
     )
     if args.flash_attention_range == "tile":  # INT8 throughout, up to the finished frame
         flash.use_tile_attention(deep=encoder.high_bit_depth)
@@ -472,16 +470,14 @@ def main(args):
         if args.flash_attention == "int8":
             flash.use_int8_attention()
             flash.use_frame_graph()  # after the other options: it records their kernels
-    if args.wan_attention == "int8":
+    if args.wan_attention == "int8" and args.wan_attention_range != "tile":
         wan.use_int8_attention()
-    if args.wan_attention_range == "tile":
-        wan.use_tile_attention()
     sampler = WanVSRPipeline(
         scheduler_config={"num_train_timesteps": 1000, "shift": 5.0},
         sampling={
             "execution_mode": "streaming",
             "num_inference_steps": 1,
-            "timesteps": [1000],
+            "timesteps": [TIMESTEP],
             "guidance_scale": 1.0,
             "seed": args.seed,
             "kv_cache_window_size": wan.temporal_context_frames,

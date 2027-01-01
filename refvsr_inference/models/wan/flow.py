@@ -1,10 +1,26 @@
+# Modified in this fork (2027-01-02): FlowMatchSchedule in place of diffusers' scheduler, which
+# takes 2 seconds to import (same values).
 """Inference-only flow-matching scheduler helpers."""
 
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import torch
-from diffusers import FlowMatchEulerDiscreteScheduler
+
+
+class FlowMatchSchedule:
+    """What is used here of diffusers' FlowMatchEulerDiscreteScheduler: the shifted noise
+    levels, ending with 0, and their timesteps."""
+
+    def __init__(self, num_train_timesteps: int = 1000, shift: float = 1.0):
+        self.config = SimpleNamespace(num_train_timesteps=num_train_timesteps, shift=shift)
+
+    def set_timesteps(self, sigmas: Sequence[float], device: torch.device) -> None:
+        shift, sigmas = self.config.shift, torch.tensor(sigmas, dtype=torch.float32)
+        sigmas = (shift * sigmas / (1 + (shift - 1) * sigmas)).to(device)
+        self.timesteps = sigmas * self.config.num_train_timesteps
+        self.sigmas = torch.cat([sigmas, sigmas.new_zeros(1)])
 
 
 def normalize_flow_match_scheduler_config(
@@ -21,7 +37,7 @@ def normalize_flow_match_scheduler_config(
 
 
 def set_custom_flow_timesteps(
-    scheduler: FlowMatchEulerDiscreteScheduler,
+    scheduler: FlowMatchSchedule,
     timesteps: Sequence[float],
     *,
     device: torch.device,

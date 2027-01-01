@@ -1,15 +1,16 @@
-// Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
+// Added in this fork (2026-12-31; areas of any shape 2027-01-02). Licensed under the Apache License, Version 2.0,
 // like the rest of RelayVSR (see LICENSE).
 
-// Flash's local attention (layouts: flash.cu): the queries of a tile of 8 x 16 tokens see the same keys,
-// 24 x 32 of each keyframe and 16 x 24 of each video frame (those within HALF_WINDOW columns).
+// Flash's local attention (layouts: flash_rows.cu): the queries of a tile of 8 x 16 tokens see the same keys of
+// each frame, strips of 4 x 4 tokens in an area around the tile (of a video frame those within HALF_WINDOW
+// columns).
 #define SLOTS 4
 #define SLOT (2 * 8 * STRIP_BYTES)  // the keys and the values of 8 strips
-#define MOST_UNITS 18
 
 // PLANES 0, 1: the keyframes, 2: the current frame, 3: the previous one; the last ones may be null.
-// ITEMS: what to do, the most work first: a tile, the first of its heads << 16 and how many << 20; the
-// heads share their keys. Q and OUT: [HQ][count][2][32 lanes] with a scale for each token.
+// ITEMS: what to do, the most work first: a tile, the first of its heads << 16 and how many << 20 (they
+// share their keys), and how many strips it reads of each plane, in bytes. STRIPS [tile][4 planes][MOST_STRIPS]:
+// which ones, each with its column << 20. Q and OUT: [HQ][count][2][32 lanes] with a scale for each token.
 //
 // One block of 16 warps stays on each processor and takes one item after another; NEXT counts them (0
 // before and after). A warp has 16 queries (4 x 4 tokens) of one head. The keys and values arrive in
@@ -19,7 +20,7 @@
 extern "C" __global__ PER_PROCESSOR void attend(
        const uint4* __restrict__ Q, const float* __restrict__ Q_SCALE, const uint2* __restrict__ Q_BEFORE, const float* __restrict__ Q_EXTRA,
        const char* __restrict__ PLANE0, const char* __restrict__ PLANE1, const char* __restrict__ PLANE2, const char* __restrict__ PLANE3,
-       uint4* __restrict__ OUT, float* __restrict__ OUT_SCALE, const int* __restrict__ ITEMS, int items, int* NEXT, int H, int W, int shift) {
+       uint4* __restrict__ OUT, float* __restrict__ OUT_SCALE, const int2* __restrict__ ITEMS, const int* __restrict__ STRIPS, int items, int* NEXT, int H, int W, int shift) {
     extern __shared__ __align__(128) char shared[];
     float* value_scales = (float*)(shared + SLOTS * SLOT);  // [plane][D]
     float* value_ratios = value_scales + 4 * D;             // of the plane before to this one
@@ -52,27 +53,26 @@ extern "C" __global__ PER_PROCESSOR void attend(
             if (tid == 0 && item == items + (int)gridDim.x - 1) *NEXT = 0;  // the last one: for the next launch
             break;
         }
-        const int what = ITEMS[item], tile = what & 0xFFFF, first_head = what >> 16 & 15, group = first_head / (HQ / HK);
-        // In blocks of 4 x 4 tokens: the tile (2 x 4), and the keys around it that are in the frame.
+        const int2 what = ITEMS[item];
+        const int tile = what.x & 0xFFFF, first_head = what.x >> 16 & 15, group = first_head / (HQ / HK);
+        // The tile (2 x 4 strips), and the units of each plane's strips.
         const int top = 2 * (tile / tile_columns) - shift, left = 4 * (tile % tile_columns) - 2 * shift;
-        const int cy0 = max(top - 2, 0), cy1 = min(top + 4, rows), cx0 = max(left - 2, 0), cx1 = min(left + 6, columns);
-        const int vy0 = max(top - 1, 0), vy1 = min(top + 3, rows), vx0 = max(left - 1, 0), vx1 = min(left + 5, columns);
-        const int nc = (cy1 - cy0) * (cx1 - cx0), nv = (vy1 - vy0) * (vx1 - vx0), uc = (nc + 7) / 8, uv = (nv + 7) / 8;
-        const int still = (PLANE1 ? 2 : 1) * uc, units = still + (PLANE3 ? 2 : PLANE2 ? 1 : 0) * uv;
-        auto plane_of = [&](int unit) { return unit < still ? (unit >= uc) : 2 + (unit >= still + uv); };
-        auto blocks_of = [&](int unit) {
-            return unit + 1 == uc || unit + 1 == still ? nc - (uc - 1) * 8 : unit + 1 == still + uv || unit + 1 == units ? nv - (uv - 1) * 8 : 8;
+        int first[5] = {0};
+        auto strips_of = [&](int plane) { return what.y >> plane * 8 & 255; };
+        UNROLL for (int plane = 0; plane < 4; ++plane) first[plane + 1] = first[plane] + (strips_of(plane) + 7) / 8;
+        const int units = first[4];
+        auto plane_of = [&](int unit) { return (unit >= first[1]) + (unit >= first[2]) + (unit >= first[3]); };
+        auto blocks_of = [&](int unit, int plane) {
+            const int before = plane == 0 ? 0 : plane == 1 ? first[1] : plane == 2 ? first[2] : first[3];
+            return min(strips_of(plane) - (unit - before) * 8, 8);
         };
-        // What the units are: a block, and above it its column.
         if (tid < units * 8) {
             const int unit = tid >> 3, plane = plane_of(unit);
-            const bool video = plane >= 2;
-            const int x0 = video ? vx0 : cx0, width = video ? vx1 - vx0 : cx1 - cx0;
-            const int at = (unit - (video ? still : 0)) % (video ? uv : uc) * 8 + (tid & 7);
-            const int x = x0 + at % width, block = ((video ? vy0 : cy0) + at / width) * columns + x;
-            const bool there = at < (video ? nv : nc);
-            list[tid] = there ? x << 20 | block : -1;
-            key_scales[tid] = there ? key_scales_of(plane_at(plane), count, group)[block] : 0.f;
+            const bool there = (tid & 7) < blocks_of(unit, plane);
+            const int before = plane == 0 ? 0 : plane == 1 ? first[1] : plane == 2 ? first[2] : first[3];
+            const int strip = there ? STRIPS[(tile * 4 + plane) * MOST_STRIPS + tid - before * 8] : -1;
+            list[tid] = strip;
+            key_scales[tid] = there ? key_scales_of(plane_at(plane), count, group)[strip & 0xFFFFF] : 0.f;
         }
         auto load = [&](int unit) {
             const int piece = tid & 63, e = tid >> 6, block = list[unit * 8 + e];
@@ -85,7 +85,7 @@ extern "C" __global__ PER_PROCESSOR void attend(
         };
         // 4 x 4 queries of one head to a warp: those of the tile that are in the frame, for each head.
         const int qy0 = max(top, 0), qx0 = max(left, 0), q_columns = min(left + 4, columns) - qx0, each = (min(top + 2, rows) - qy0) * q_columns;
-        const int head = warp < each * (what >> 20) ? first_head + warp / each : -1, by = qy0 + warp % each / q_columns, bx = qx0 + warp % each % q_columns;
+        const int head = warp < each * (what.x >> 20) ? first_head + warp / each : -1, by = qy0 + warp % each / q_columns, bx = qx0 + warp % each % q_columns;
         __syncthreads();
         load(0);
         if (units > 1) load(1);
@@ -199,7 +199,7 @@ extern "C" __global__ PER_PROCESSOR void attend(
         count_up(arrived, 0);
         count_up(arrived, 1);
         for (int unit = 0; unit < units; ++unit) {
-            const int plane = plane_of(unit), blocks = blocks_of(unit), next = unit + 2;
+            const int plane = plane_of(unit), blocks = blocks_of(unit, plane), next = unit + 2;
             wait_for(arrived, unit);
             if (next < units) { wait_for(done, next - SLOTS); load(next); }
             COMMIT_COPIES;

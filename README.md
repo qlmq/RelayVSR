@@ -34,7 +34,9 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   the models load; the output is bit-identical to keeping everything on the GPU.
 - **Faster, same output:** input decoded ahead, output copied off the GPU
   asynchronously, and leaner attention and RoPE kernels: about 19% faster at
-  1080p and 18% at 4K, with bit-identical output.
+  1080p and 18% at 4K, with bit-identical output. The weights go straight from the
+  file to the GPU: a run starts 3 to 9 seconds sooner and does not need 10 GB of RAM
+  to load them.
 - **Any input to 1080p or 4K:** `--height 1080` or `--height 2160` makes exactly
   that height from any input size, with the right width for non-square pixels
   (DVD), and picks the 4× or the 2× model by itself.
@@ -48,10 +50,11 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   while the output changes slightly (about 48 dB PSNR against the default).
 - **Optional shared attention range:** with INT8, `--flash-attention-range tile`,
   `--wan-attention-range tile` and `--flash-overlap reuse` let neighboring tokens
-  share the area they attend to, in CUDA C kernels written for it: about 1% less detail
-  for a fraction of the time, and half the KV cache. With NVENC on an RTX 4070 Ti Super,
-  1080p takes 13 ms (76 fps) and 4K 49 ms (20 fps) per frame, and 11 ms (92 fps) and
-  39 ms (25 fps) with `--window-size 24`, where the encoder is almost the limit.
+  share the area they attend to, and run both transformers in CUDA C kernels written for
+  it: the same detail (46 dB PSNR against the default) in a fifth of the time, with half
+  the KV cache. With NVENC on an RTX 4070 Ti Super, 1080p takes 11.6 ms (86 fps) and 4K
+  43.5 ms (23 fps) per frame, and 10 ms (99 fps) and 38 ms (26 fps) with
+  `--window-size 24`, where the encoder is the limit.
   (`medium` and `narrow` are smaller ranges per token; they also work without INT8.)
 - **Correct colors:** the input is converted with its own YUV matrix, range and
   chroma siting, and the output is written as tagged BT.709 (the original used
@@ -73,7 +76,7 @@ memory on 16 GB already at 624×360 input. This fork runs it on a
   ranges need an RTX 30 series GPU or later
 - 32 GB of RAM or more for 4K output (about 15 GiB of it page-locked), and on
   Windows about 32 GiB of free virtual memory (RAM + page file); with all the INT8 and
-  `tile` options about 23 GiB
+  `tile` options about 20 GiB (22 GiB with NVENC)
 - [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13
 
 See [Installation](docs/installation.md) for details.

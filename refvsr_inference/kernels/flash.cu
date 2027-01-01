@@ -1,47 +1,43 @@
-// Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
-// like the rest of RelayVSR (see LICENSE).
+// Added in this fork (2026-12-31; the encoders' biases and SiLU 2027-01-02). Licensed under the Apache
+// License, Version 2.0, like the rest of RelayVSR (see LICENSE).
 
-// Flash's transformer layers in INT8. See models/flash/_frame_kernels.py for the order of the launches.
-//
-// Tokens go in strips of 4 x 4 (count of them), padded with zeros at the right and the bottom, and
-// all values stay in the order in which the lanes of a warp hold them: after a product, lane
-// 4 r + j has the outputs 8 n + 2 j + e (e = 0, 1) of the tokens r and r + 8 (h = 0, 1).
-//   Rows of BF16 (X): [count][128 channels each][h][4 p][32 lanes][n = 4 p ... 4 p + 3][e].
-//   Rows of INT8, the registers of the next product's A: [32 channels each][32 lanes][4 words]. Word
-//   2 i + h has the outputs of n = 2 i and 2 i + 1 (of 4), so that the product takes the channels in
-//   another order, as do the rows of its weights (_ORDER in the Python part).
-//   A KV plane, the keys and values of one frame: keys [HK][count][16 tokens][D], values
-//   [HK][count][D][16 tokens], the scales of the keys [HK][count] and of the values [HK][D].
-//   Byte 4 j + b of a row of values belongs to token b / 2 * 8 + 2 j + b % 2: lane j of the softmax
-//   has its weight in byte b.
-#define DIM 512                 // channels of a token
-#define D 64                    // of a head
-#define HQ 8                    // heads of queries
-#define HK 2                    // of keys and values
-#define STRIP_BYTES (16 * D)    // of one head
-#define TILE (128 * DIM)        // bytes of the weights of 128 outputs
+// Flash's transformer layers in INT8, but for the attention (layouts: flash_rows.cu), and what stands between
+// the convolutions of its encoders, in BF16.
 
-INLINE const char* keys_of(const char* plane, int count, int group) { return plane + (size_t)group * count * STRIP_BYTES; }
-INLINE const char* values_of(const char* plane, int count, int group) { return plane + (size_t)(HK + group) * count * STRIP_BYTES; }
-INLINE const float* key_scales_of(const char* plane, int count, int group) { return (const float*)(plane + (size_t)2 * HK * count * STRIP_BYTES) + group * count; }
-INLINE const float* value_scales_of(const char* plane, int count, int group) { return key_scales_of(plane, count, HK) + group * D; }
+INLINE float silu(float v) { return fmaf(0.5f * v, tanh_(0.5f * v), 0.5f * v); }
+// SiLU(X + BIAS) in place. X [vectors][8]: the output of a convolution, whose channels are ``groups`` vectors.
+extern "C" __global__ __launch_bounds__(256) void activate(uint4* __restrict__ X, const float4* __restrict__ BIAS, int groups, int vectors) {
+    UNROLL for (int k = 0; k < 4; ++k) {
+        const int i = (blockIdx.x * 4 + k) * 256 + threadIdx.x;
+        if (i >= vectors) return;
+        const uint4 v = X[i];
+        const float4 a = BIAS[i % groups * 2], b = BIAS[i % groups * 2 + 1];
+        X[i] = make_uint4(pair(silu(to_float(v.x) + a.x), silu(to_float(v.x >> 16) + a.y)), pair(silu(to_float(v.y) + a.z), silu(to_float(v.y >> 16) + a.w)),
+                          pair(silu(to_float(v.z) + b.x), silu(to_float(v.z >> 16) + b.y)), pair(silu(to_float(v.w) + b.z), silu(to_float(v.w >> 16) + b.w)));
+    }
+}
 
-// The first X: the RMSNorm of an encoder's output FROM (BF16 [H][W][DIM]), plus EMBEDDING.
-// WEIGHT, EMBEDDING [4][j][16 n][e]. A block for each strip, a warp for 128 channels.
-extern "C" __global__ __launch_bounds__(128) void begin(const unsigned* __restrict__ FROM, int H, int W, const float2* __restrict__ WEIGHT, float eps,
-                                                         const float2* __restrict__ EMBEDDING, uint4* __restrict__ X) {
+// The first X: the RMSNorm of FROM + BIAS, the output of an encoder (FROM: BF16 [H][W][DIM]), plus
+// EMBEDDING. BIAS, WEIGHT, EMBEDDING [4][j][16 n][e]. A block for each strip, a warp for 128 channels.
+extern "C" __global__ __launch_bounds__(128) void begin(const unsigned* __restrict__ FROM, int H, int W, const float2* __restrict__ BIAS, const float2* __restrict__ WEIGHT,
+                                                         float eps, const float2* __restrict__ EMBEDDING, uint4* __restrict__ X) {
     __shared__ float found[4][16];
     const int lane = threadIdx.x & 31, j = lane & 3, r = lane >> 2, tile = threadIdx.x >> 5;
     const int y = blockIdx.y * 4 + r / 4, x = blockIdx.x * 4 + r % 4, strip = blockIdx.y * gridDim.x + blockIdx.x;
-    unsigned v[2][16];
+    float v[2][32];
     UNROLL for (int h = 0; h < 2; ++h) {
         const bool inside = x < W && y + 2 * h < H;
         const unsigned* from = FROM + (((size_t)(y + 2 * h) * W + x) * DIM + tile * 128) / 2 + j;
-        UNROLL for (int n = 0; n < 16; ++n) v[h][n] = inside ? from[4 * n] : 0;
+        UNROLL for (int n = 0; n < 16; ++n) {
+            const unsigned two = inside ? from[4 * n] : 0;
+            const float2 bias = BIAS[(tile * 4 + j) * 16 + n];
+            v[h][2 * n] = inside ? to_float(two) + bias.x : 0.f;
+            v[h][2 * n + 1] = inside ? to_float(two >> 16) + bias.y : 0.f;
+        }
     }
     UNROLL for (int h = 0; h < 2; ++h) {
         float sum = 0.f;
-        UNROLL for (int n = 0; n < 16; ++n) { const float a = to_float(v[h][n]), b = to_float(v[h][n] >> 16); sum = fmaf(a, a, fmaf(b, b, sum)); }
+        UNROLL for (int n = 0; n < 32; ++n) sum = fmaf(v[h][n], v[h][n], sum);
         sum = sum_lanes(sum, 4);
         if (j == 0) found[tile][r + 8 * h] = sum;
     }
@@ -52,7 +48,7 @@ extern "C" __global__ __launch_bounds__(128) void begin(const unsigned* __restri
             unsigned w[4];
             UNROLL for (int k = 0; k < 4; ++k) {
                 const float2 a = WEIGHT[(tile * 4 + j) * 16 + 4 * p + k], b = EMBEDDING[(tile * 4 + j) * 16 + 4 * p + k];
-                w[k] = pair(fmaf(to_float(v[h][4 * p + k]) * by, a.x, b.x), fmaf(to_float(v[h][4 * p + k] >> 16) * by, a.y, b.y));
+                w[k] = pair(fmaf(v[h][8 * p + 2 * k] * by, a.x, b.x), fmaf(v[h][8 * p + 2 * k + 1] * by, a.y, b.y));
             }
             X[((size_t)strip * 32 + tile * 8 + h * 4 + p) * 32 + lane] = make_uint4(w[0], w[1], w[2], w[3]);
         }

@@ -13,13 +13,12 @@
   - 4K output fits in 16 GB by keeping parts of Wan in CPU
     memory (see [Memory planning](usage.md#memory-planning)). Smaller GPUs
     work the same way, down to about 4 GB of free memory at 1080p.
-- RAM: 16 GB is enough for 1080p (the process peaks at 10 GiB while the
-  models load). For 4K, 32 GB or more: about 15 GiB of page-locked memory
-  while processing (more when other programs use the GPU), and while the
-  models load also the whole Wan checkpoint (9.7 GiB) plus 2 GiB. On Windows,
-  also free virtual memory (RAM + page file): about 21 GiB for 1080p and
-  32 GiB for 4K. With all the `int8` and `tile` options 4K needs less: about
-  23 GiB, 4 GiB of it page-locked.
+- RAM: 16 GB is enough for 1080p. For 4K, 32 GB or more: about 15 GiB of
+  page-locked memory while processing (more when other programs use the GPU).
+  Loading needs no more than that: the weights go from the file to the GPU in small
+  pieces. On Windows, also free virtual memory (RAM + page file): about 21 GiB for
+  1080p and 32 GiB for 4K, 1–2 GiB more with NVENC. With all the `int8` and `tile`
+  options 4K needs less: about 20 GiB (22 GiB with NVENC), 1 to 4 GiB of it page-locked.
 - Python 3.11–3.13 and [uv](https://docs.astral.sh/uv/).
 
 ## Install with uv

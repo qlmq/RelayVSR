@@ -1,5 +1,6 @@
 # Modified in this fork (2026-12-31): the scheduler is set up once instead of for every
 # keyframe, which made the CPU wait for the GPU to finish all its work (same values).
+# 2027-01-02: without diffusers; the timesteps must be given.
 """Single-step Wan latent sampling used by collaborative inference."""
 
 from __future__ import annotations
@@ -9,10 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
-from diffusers import FlowMatchEulerDiscreteScheduler
-from diffusers.utils.torch_utils import randn_tensor
 
-from .flow import expand_timesteps_to_token_sequence, set_custom_flow_timesteps
+from .flow import (
+    FlowMatchSchedule,
+    expand_timesteps_to_token_sequence,
+    set_custom_flow_timesteps,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,10 +95,9 @@ class WanVSRPipeline:
             if isinstance(sampling, WanVSRSamplingConfig)
             else WanVSRSamplingConfig.from_mapping(sampling)
         )
-        resolved_scheduler_config = dict(scheduler_config)
-        if self.sampling.timesteps is None and self.sampling.shift is not None:
-            resolved_scheduler_config["shift"] = self.sampling.shift
-        self._scheduler = FlowMatchEulerDiscreteScheduler.from_config(resolved_scheduler_config)
+        if self.sampling.timesteps is None:
+            raise ValueError("sampling.timesteps must be given.")
+        self._scheduler = FlowMatchSchedule(**scheduler_config)
         self._streaming_conditioning_cache: Any | None = None
         self._streaming_step: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -276,17 +278,11 @@ class WanVSRPipeline:
         return frame_latents + sigma_step * model_pred.float()
 
     def _set_timesteps(self, device: torch.device) -> torch.Tensor:
-        if self.sampling.timesteps is not None:
-            return set_custom_flow_timesteps(
-                self._scheduler,
-                self.sampling.timesteps,
-                device=device,
-            )
-        self._scheduler.set_timesteps(
-            num_inference_steps=self.sampling.num_inference_steps,
+        return set_custom_flow_timesteps(
+            self._scheduler,
+            self.sampling.timesteps,
             device=device,
         )
-        return self._scheduler.timesteps
 
 
 def _prepare_wan_latents(
@@ -311,7 +307,16 @@ def _prepare_wan_latents(
     latents = torch.empty(shape, device=device, dtype=dtype)
     frame_shape = (shape[0], shape[1], 1, shape[3], shape[4])
     for frame in range(num_frames):
-        latents[:, :, frame : frame + 1] = randn_tensor(
-            frame_shape, generator=generator, device=device, dtype=dtype
-        )
+        latents[:, :, frame : frame + 1] = _noise(frame_shape, generator, device, dtype)
     return latents
+
+
+def _noise(shape, generators, device, dtype):
+    """Normal noise [N, ...]: sample i from generators[i], or all from PyTorch's own one."""
+    if generators is None:
+        return torch.randn(shape, device=device, dtype=dtype)
+    size = (1, *shape[1:])
+    return torch.cat([
+        torch.randn(size, generator=generator, device=device, dtype=dtype)
+        for generator in generators
+    ])

@@ -1,6 +1,6 @@
-# Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
-# like the rest of RelayVSR (see LICENSE). Adapted from the FlashVSR+ fork's
-# models/nvrtc.py (Apache License 2.0).
+# Added in this fork (2026-12-31; compiler options 2027-01-02). Licensed under the Apache
+# License, Version 2.0, like the rest of RelayVSR (see LICENSE). Adapted from the FlashVSR+
+# fork's models/nvrtc.py (Apache License 2.0).
 """CUDA C kernels, compiled for this GPU with NVRTC (which PyTorch installs) and started on
 PyTorch's current stream through the CUDA driver. No compiler and no build step is needed."""
 
@@ -101,14 +101,15 @@ def stream():
 
 
 class Kernels:
-    """The kernels of CUDA C files next to this one, compiled together with ``macros``."""
+    """The kernels of CUDA C files next to this one, compiled together with ``macros``, and
+    with ``options`` for the compiler."""
 
-    def __init__(self, files, **macros):
+    def __init__(self, files, options=(), **macros):
         torch.zeros(1, device="cuda")  # makes PyTorch's CUDA context current
         major, minor = torch.cuda.get_device_capability()
         folder = Path(__file__).parent
         source = "".join((folder / name).read_text(encoding="utf-8") for name in files)
-        options = [f"-arch=sm_{major}{minor}", "-std=c++17", "-default-device"]
+        options = [f"-arch=sm_{major}{minor}", "-std=c++17", "-default-device", *options]
         options += [f"-D{name}={value}" for name, value in macros.items()]
         self.module, self.functions = ctypes.c_void_p(), {}
         _check(_driver().cuModuleLoadData(ctypes.byref(self.module), _compiled(source, options)),

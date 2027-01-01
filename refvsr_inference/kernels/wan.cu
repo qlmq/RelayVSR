@@ -1,9 +1,8 @@
-// Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
+// Added in this fork (2026-12-31; between the fused products 2027-01-02). Licensed under the Apache License, Version 2.0,
 // like the rest of RelayVSR (see LICENSE).
 
-// Wan's attention in INT8. Rows of tokens (from and to the linear layers) are in the order of the frame,
-// [H * W][channels]; the attention itself takes strips of 4 x 4 tokens (count of them), whose tokens
-// outside the frame are zeros.
+// Wan's attention in INT8, between the products of wan_products.cu (layouts: wan_rows.cu). It takes strips of
+// 4 x 4 tokens (count of them), whose tokens outside the frame are zeros.
 //   Q [HEADS][count][4][32 lanes]: the registers of a product's A (common.cu), with a scale for each token,
 //   Q_SCALE [HEADS][count][16].
 //   A KV plane, the keys and values of a frame: keys [HEADS][count][16 tokens][D], values
@@ -17,15 +16,17 @@ INLINE const char* keys_of(const char* plane, int count, int head) { return plan
 INLINE const char* values_of(const char* plane, int count, int head) { return plane + (size_t)(HEADS + head) * count * STRIP_BYTES; }
 INLINE const float4* scales_of(const char* plane, int count, int head) { return (const float4*)(plane + (size_t)2 * HEADS * count * STRIP_BYTES) + head * count; }
 
-// Q and the KV plane of a frame from the output of the three linear layers, FROM [H * W][Q, K, V][HEADS][D] in
-// BF16. The RMSNorms of the queries and keys take all heads together: SQUARES [H * W][Q, K, V][HEADS] has the sums of
-// the squares. The rotary embedding turns the pairs of channels by ANGLES [H * W][D / 2][cos, sin], in FP16. A lane has
-// the channels 32 g + 8 j ... 32 g + 8 j + 7 of the tokens r and r + 8: of Q and K, the bytes 4 j ... 4 j + 3 and 16 + 4 j ...
-// 16 + 4 j + 3 of each 32. A warp has a head of a strip.
+// Q and the KV plane of a frame from the product of the three linear layers, FROM [Q, K, V][HEADS][tokens][D] in
+// BF16. The RMSNorms of the queries and keys take all heads together: SQUARES [Q, K][tokens][HEADS] has the sums of
+// the squares; the norms' weights are in FROM already. tokens: H * W and more, whole windows. The rotary embedding turns
+// the pairs of channels by ANGLES [H * W][D / 2][cos, sin], in FP16. From here to the attention's result the channels are
+// in the order of FROM. A lane has the channels 32 g + 8 j ... 32 g + 8 j + 7 of the tokens r and r + 8: of Q and K, the
+// bytes 4 j ... 4 j + 3 and 16 + 4 j ... 16 + 4 j + 3 of each 32. A warp has a head of a strip.
 extern "C" __global__ PER_PROCESSOR void prepare(
-       const uint4* __restrict__ FROM, const float2* __restrict__ SQUARES, const float4* __restrict__ Q_WEIGHT, const float4* __restrict__ K_WEIGHT,
-       float q_eps, float k_eps, const uint4* __restrict__ ANGLES, uint4* __restrict__ Q, float* __restrict__ Q_SCALE, char* __restrict__ PLANE, int H, int W) {
+       const uint4* __restrict__ FROM, const float2* __restrict__ SQUARES, const uint4* __restrict__ ANGLES,
+       uint4* __restrict__ Q, float* __restrict__ Q_SCALE, char* __restrict__ PLANE, int H, int W) {
     const int lane = threadIdx.x & 31, j = lane & 3, r = lane >> 2, columns = (W + 3) / 4, count = (H + 3) / 4 * columns;
+    const size_t tokens = (H * W + ROWS - 1) / ROWS * ROWS;
     // attend reads strips in pairs. With an odd number of columns the last pair's second one is not there: no key of
     // it counts, but its weight, 0, times a scale that is not a number would not be 0.
     if (blockIdx.x == 0 && threadIdx.x == 0) *(float4*)scales_of(PLANE, count, HEADS) = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -36,7 +37,7 @@ extern "C" __global__ PER_PROCESSOR void prepare(
         const size_t at = (size_t)head * count + strip;
         auto read = [&](uint4 (&v)[2][4], int which) {
             UNROLL for (int h = 0; h < 2; ++h) UNROLL for (int g = 0; g < 4; ++g)
-                v[h][g] = inside[h] ? FROM[((size_t)token[h] * 3 * HEADS + which * HEADS + head) * (D / 8) + 4 * g + j] : make_uint4(0, 0, 0, 0);
+                v[h][g] = inside[h] ? FROM[((which * HEADS + head) * tokens + token[h]) * (D / 8) + 4 * g + j] : make_uint4(0, 0, 0, 0);
         };
         auto channel = [](const uint4& v, int k) {
             const unsigned two = k < 2 ? v.x : k < 4 ? v.y : k < 6 ? v.z : v.w;
@@ -44,23 +45,21 @@ extern "C" __global__ PER_PROCESSOR void prepare(
         };
         // The normalized and turned rows of the queries or keys as whole numbers, with one scale for each token (Q) or
         // for all 16 (K). No turn changes the largest length of a pair. words[h][g][b]: the bytes 16 b + 4 j ... of each 32.
-        auto turn = [&](int which, const float4* weight, float eps, unsigned (&words)[2][4][2], float (&scale)[2]) {
+        auto turn = [&](int which, unsigned (&words)[2][4][2], float (&scale)[2]) {
             uint4 v[2][4];
             float in[2][4][8];
             read(v, which);
             UNROLL for (int h = 0; h < 2; ++h) {
                 float all = 0.f, high = 1e-20f;
                 UNROLL for (int i = 0; i < HEADS / 8; ++i) {  // each lane adds up a quarter of the heads
-                    const float2 two = inside[h] ? SQUARES[((size_t)token[h] * 3 + which) * (HEADS / 2) + i * 4 + j] : make_float2(0.f, 0.f);
+                    const float2 two = inside[h] ? SQUARES[(which * tokens + token[h]) * (HEADS / 2) + i * 4 + j] : make_float2(0.f, 0.f);
                     all += two.x + two.y;
                 }
                 UNROLL for (int g = 0; g < 4; ++g) {
-                    const float4 low = weight[(head * D + 32 * g) / 4 + 2 * j], up = weight[(head * D + 32 * g) / 4 + 2 * j + 1];
-                    const float w[8] = {low.x, low.y, low.z, low.w, up.x, up.y, up.z, up.w};
-                    UNROLL for (int k = 0; k < 8; ++k) in[h][g][k] = channel(v[h][g], k) * w[k];
+                    UNROLL for (int k = 0; k < 8; ++k) in[h][g][k] = channel(v[h][g], k);
                     UNROLL for (int k = 0; k < 8; k += 2) high = fmaxf(high, fmaf(in[h][g][k], in[h][g][k], in[h][g][k + 1] * in[h][g][k + 1]));
                 }
-                const float inverse = rsqrtf(sum_lanes(all, 4) / (HEADS * D) + eps);
+                const float inverse = rsqrtf(sum_lanes(all, 4) / (HEADS * D) + EPS);
                 scale[h] = sqrtf(over_lanes(high, 1, 4)) * inverse / 127.f;
                 UNROLL for (int g = 0; g < 4; ++g) UNROLL for (int k = 0; k < 8; ++k) in[h][g][k] *= inverse;
             }
@@ -83,10 +82,10 @@ extern "C" __global__ PER_PROCESSOR void prepare(
         };
         unsigned words[2][4][2];
         float scale[2];
-        turn(0, Q_WEIGHT, q_eps, words, scale);
+        turn(0, words, scale);
         UNROLL for (int g = 0; g < 4; ++g) Q[(at * 4 + g) * 32 + lane] = make_uint4(words[0][g][0], words[1][g][0], words[0][g][1], words[1][g][1]);
         if (j == 0) UNROLL for (int h = 0; h < 2; ++h) Q_SCALE[at * 16 + r + 8 * h] = scale[h];
-        turn(1, K_WEIGHT, k_eps, words, scale);
+        turn(1, words, scale);
         unsigned* keys = (unsigned*)(keys_of(PLANE, count, head) + (size_t)strip * STRIP_BYTES);
         UNROLL for (int h = 0; h < 2; ++h) UNROLL for (int g = 0; g < 4; ++g) UNROLL for (int b = 0; b < 2; ++b)
             keys[((r + 8 * h) * D + 32 * g + 16 * b) / 4 + j] = words[h][g][b];
@@ -116,109 +115,75 @@ extern "C" __global__ PER_PROCESSOR void prepare(
     }
 }
 
-// Cross-attention with the prompt, which is always the same and mostly padding: the padding tokens have the
-// same key and value, so that KEYS keys are enough, one of them with the weight of all these. In BF16 and FP16.
-//   FROM [rows][HEADS][D]: the output of the queries' linear layer, SQUARES [rows][HEADS] the sums of its squares, for
-//   the RMSNorm. K [HEADS][2][KEYS][D / 2] in BF16 has that norm's weight in it and the scale of the softmax; V
-//   [HEADS][D][KEYS] in FP16; both in the lanes' order (TileKernels.cross_terms). BIAS: log2 of how many keys each
-//   one stands for. OUT: INT8 rows with a scale for each head.
-// A block has one head and a part of the rows, a warp 16 of them at a time.
+// Cross-attention with the prompt, which is always the same: KEYS different tokens, each with the logarithm of how
+// many there are as a bias. The result are the weights themselves, for a product that has the values in its weights
+// (_fused_blocks.py): UINT8 rows, a step for two heads, times SIZES, those of the values.
+//   Q, SCALES, SQUARES: of the product QUERY. K [HEADS][KEYS / 16][D / 32][32]: INT8, the registers of the products' B.
+//   TERMS [HEADS][KEYS / 2]: the scales and biases of two keys. SIZES, the same: two numbers.
 #define KEYS 64
-#define MULTIPLY_FLOAT(NAME, TYPE)                                                                      \
-INLINE void NAME(float* sum, const unsigned* a, const unsigned* b) {                                    \
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32." TYPE "." TYPE ".f32 "                         \
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"                                \
-                 : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])                               \
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));                   \
-}
-MULTIPLY_FLOAT(multiply_bf16, "bf16")
-MULTIPLY_FLOAT(multiply_fp16, "f16")
-
-extern "C" __global__ __launch_bounds__(8 * 32, 2) void cross_attend(
-       const uint4* __restrict__ FROM, const float2* __restrict__ SQUARES, const char* __restrict__ K, const char* __restrict__ V, const float* __restrict__ BIAS,
-       char* __restrict__ OUT, float* __restrict__ OUT_SCALE, float eps, int rows) {
-    __shared__ __align__(128) char keys[2 * KEYS * D], values[2 * KEYS * D];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, j = lane & 3, r8 = lane >> 2, head = blockIdx.y;
-    const int strips = (rows + 15) / 16, first = blockIdx.x * strips / gridDim.x, last = (blockIdx.x + 1) * strips / gridDim.x;
-    const unsigned mine = place((lane & 7) + (lane >> 4) * 8, (lane >> 3) & 1), k_at = shared_address(keys), v_at = shared_address(values);
-    UNROLL for (int at = 0; at < 2 * KEYS * D; at += 8 * 32 * 16) {
-        copy16(k_at + at + tid * 16, K + (size_t)head * 2 * KEYS * D + at + tid * 16);
-        copy16(v_at + at + tid * 16, V + (size_t)head * 2 * KEYS * D + at + tid * 16);
+extern "C" __global__ __launch_bounds__(8 * 32) void cross_attend(
+       const uint4* __restrict__ Q, const float* __restrict__ SCALES, const float2* __restrict__ SQUARES, const uint4* __restrict__ K,
+       const float4* __restrict__ TERMS, const float2* __restrict__ SIZES, char* __restrict__ OUT) {
+    __shared__ float tops[2][ROWS];
+    const int tid = threadIdx.x, lane = tid & 31, j = lane & 3, warp_m = tid >> 6, warp_n = tid >> 5 & 1;
+    const int window = blockIdx.x, head = blockIdx.y * 2 + warp_n;
+    const size_t at = (size_t)window * HEADS + head;
+    unsigned a[2][D / 32][4];
+    float scale[2][2];
+    UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int h = 0; h < 2; ++h) {
+        const int row = warp_m * 32 + m * 16 + h * 8 + (lane >> 2);
+        float all = 0.f;
+        UNROLL for (int i = 0; i < HEADS / 8; ++i) { const float2 two = SQUARES[((size_t)window * ROWS + row) * (HEADS / 2) + i * 4 + j]; all += two.x + two.y; }
+        scale[m][h] = inverse_root(sum_lanes(all, 4) * (1.f / DIM) + EPS) * SCALES[at * ROWS + row];
     }
-    COMMIT_COPIES;
-    float bias[KEYS / 8][2];
-    UNROLL for (int g = 0; g < KEYS / 8; ++g) UNROLL for (int e = 0; e < 2; ++e) bias[g][e] = BIAS[8 * g + 2 * j + e];
-    WAIT_FOR_COPIES;
+    UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int part = 0; part < D / 32; ++part) {
+        const uint4 x = Q[((at * 8 + warp_m * 2 + m) * (D / 32) + part) * 32 + lane];
+        a[m][part][0] = x.x; a[m][part][1] = x.y; a[m][part][2] = x.z; a[m][part][3] = x.w;
+    }
+    const Start start = start_of_sums();
+    int sum[2][KEYS / 8][4];
+    UNROLL for (int q = 0; q < KEYS / 16; ++q) UNROLL for (int part = 0; part < D / 32; ++part) {
+        const uint4 v = K[((head * (KEYS / 16) + q) * (D / 32) + part) * 32 + lane];
+        const unsigned b[4] = {v.x, v.y, v.z, v.w};
+        UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int n = 0; n < 2; ++n) multiply_signed(sum[m][q * 2 + n], a[m][part], b + 2 * n, part ? nullptr : &start);
+    }
+    float weight[2][KEYS / 8][4], all[2][2], high[2][2];
+    UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int h = 0; h < 2; ++h) high[m][h] = -1e30f;
+    UNROLL for (int n = 0; n < KEYS / 8; ++n) {
+        const float4 term = TERMS[head * (KEYS / 2) + n * 4 + j];
+        UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int h = 0; h < 2; ++h) {
+            weight[m][n][h * 2] = fmaf((__int_as_float(sum[m][n][h * 2]) - MAGIC) * term.x, scale[m][h], term.z);
+            weight[m][n][h * 2 + 1] = fmaf((__int_as_float(sum[m][n][h * 2 + 1]) - MAGIC) * term.y, scale[m][h], term.w);
+            high[m][h] = fmaxf(high[m][h], fmaxf(weight[m][n][h * 2], weight[m][n][h * 2 + 1]));
+        }
+    }
+    UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int h = 0; h < 2; ++h) {
+        high[m][h] = over_lanes(high[m][h], 1, 4);
+        float total = 0.f, top = 0.f;
+        UNROLL for (int n = 0; n < KEYS / 8; ++n) {
+            const float2 size = SIZES[head * (KEYS / 2) + n * 4 + j];
+            UNROLL for (int e = 0; e < 2; ++e) {
+                float& w = weight[m][n][h * 2 + e];
+                w = exp2_(w - high[m][h]);
+                total += w;
+                w *= e ? size.y : size.x;
+                top = fmaxf(top, w);
+            }
+        }
+        all[m][h] = reciprocal(sum_lanes(total, 4));
+        high[m][h] = fmaxf(over_lanes(top, 1, 4) * all[m][h], 1e-12f);
+        if (j == 0) tops[warp_n][warp_m * 32 + m * 16 + h * 8 + (lane >> 2)] = high[m][h];
+    }
     __syncthreads();
-    for (int strip = first + warp; strip < last; strip += 8) {
-        const int row = strip * 16 + r8;
-        const bool inside[2] = {row < rows, row + 8 < rows};
-        uint4 q[2][4];
-        float inverse[2];
-        UNROLL for (int h = 0; h < 2; ++h) {
-            UNROLL for (int g = 0; g < 4; ++g) q[h][g] = inside[h] ? FROM[((size_t)(row + 8 * h) * HEADS + head) * (D / 8) + 4 * g + j] : make_uint4(0, 0, 0, 0);
-            float all = 0.f;
-            UNROLL for (int i = 0; i < HEADS / 8; ++i) {  // each lane has a quarter of the heads
-                const float2 two = inside[h] ? SQUARES[(size_t)(row + 8 * h) * (HEADS / 2) + i * 4 + j] : make_float2(0.f, 0.f);
-                all += two.x + two.y;
-            }
-            inverse[h] = rsqrtf(sum_lanes(all, 4) / (HEADS * D) + eps);
-        }
-        float score[KEYS / 8][4];
-        UNROLL for (int g = 0; g < KEYS / 8; ++g) UNROLL for (int i = 0; i < 4; ++i) score[g][i] = 0.f;
-        UNROLL for (int part = 0; part < D / 16; ++part) {
-            const uint4 low = q[0][part / 2], high = q[1][part / 2];
-            const unsigned a[4] = {part % 2 ? low.z : low.x, part % 2 ? high.z : high.x, part % 2 ? low.w : low.y, part % 2 ? high.w : high.y};
-            UNROLL for (int g = 0; g < KEYS / 16; ++g) {
-                unsigned b[4];
-                load_matrix(k_at + (mine ^ (part % 4 << 5)) + part / 4 * KEYS * D + g * 2048, b);
-                multiply_bf16(score[2 * g], a, b);
-                multiply_bf16(score[2 * g + 1], a, b + 2);
-            }
-        }
-        unsigned p[KEYS / 8][2];
-        float sum[2];
-        UNROLL for (int h = 0; h < 2; ++h) {
-            float top = -1e30f;
-            UNROLL for (int g = 0; g < KEYS / 8; ++g) UNROLL for (int e = 0; e < 2; ++e) {
-                score[g][2 * h + e] = fmaf(score[g][2 * h + e], inverse[h], bias[g][e]);
-                top = fmaxf(top, score[g][2 * h + e]);
-            }
-            top = over_lanes(top, 1, 4);
-            float all = 0.f;
-            UNROLL for (int g = 0; g < KEYS / 8; ++g) {
-                const float x = exp2_(score[g][2 * h] - top), y = exp2_(score[g][2 * h + 1] - top);
-                all += x + y;
-                p[g][h] = pair16(x, y);
-            }
-            sum[h] = sum_lanes(all, 4);
-        }
-        float total[D / 8][4];
-        UNROLL for (int n = 0; n < D / 8; ++n) UNROLL for (int i = 0; i < 4; ++i) total[n][i] = 0.f;
-        UNROLL for (int part = 0; part < KEYS / 16; ++part) {
-            const unsigned a[4] = {p[2 * part][0], p[2 * part][1], p[2 * part + 1][0], p[2 * part + 1][1]};
-            UNROLL for (int n = 0; n < D / 16; ++n) {
-                unsigned b[4];
-                load_matrix(v_at + (mine ^ (part << 5)) + n * 2048, b);
-                multiply_fp16(total[2 * n], a, b);
-                multiply_fp16(total[2 * n + 1], a, b + 2);
-            }
-        }
-        UNROLL for (int h = 0; h < 2; ++h) {
-            float largest = 1e-20f;
-            UNROLL for (int n = 0; n < D / 8; ++n) largest = fmaxf(largest, fmaxf(fabsf(total[n][2 * h]), fabsf(total[n][2 * h + 1])));
-            largest = over_lanes(largest, 1, 4);
-            const float by = 127.f / largest;
-            const size_t to = (size_t)(row + 8 * h) * HEADS + head;
-            if (j == 0 && inside[h]) OUT_SCALE[to] = largest / (127.f * sum[h]);
-            UNROLL for (int i = 0; i < 2; ++i) {
-                unsigned w[4];
-                UNROLL for (int m = 0; m < 4; ++m) {
-                    const int n = 8 * i + 2 * m;
-                    w[m] = bytes4(rounded(total[n][2 * h], by), rounded(total[n][2 * h + 1], by), rounded(total[n + 1][2 * h], by), rounded(total[n + 1][2 * h + 1], by));
-                }
-                if (inside[h]) *(uint4*)(OUT + to * D + 64 * i + 16 * j) = make_uint4(w[0], w[1], w[2], w[3]);
-            }
-        }
+    char* const out = OUT + ((size_t)window * (HEADS / 2) + blockIdx.y) * STEP_BYTES;
+    UNROLL for (int m = 0; m < 2; ++m) UNROLL for (int h = 0; h < 2; ++h) {
+        const int row = warp_m * 32 + m * 16 + h * 8 + (lane >> 2);
+        const float top = fmaxf(high[m][h], tops[warp_n ^ 1][row]);  // of the row's 128 weights
+        if (j == 0 && warp_n == 0) ((float*)(out + ROWS * 128))[row] = top * (1.f / 255.f);
+        const float by = all[m][h] * 255.f * reciprocal(top);
+        UNROLL for (int c = 0; c < KEYS / 16; ++c)
+            ((unsigned*)(out + ((warp_n * 4 + c) * ROWS + row) * 16))[j] =
+                bytes4(rounded(weight[m][2 * c][h * 2], by), rounded(weight[m][2 * c][h * 2 + 1], by),
+                       rounded(weight[m][2 * c + 1][h * 2], by), rounded(weight[m][2 * c + 1][h * 2 + 1], by));
     }
 }

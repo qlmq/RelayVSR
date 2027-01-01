@@ -7,10 +7,13 @@
 # spatial attention (use_int8_attention). The 2x model (upscale_factor=2), whose
 # lq_proj reads the native LR frame.
 # 2026-12-24: contiguous tokens for the fused kernels (same values); optional spatial
-# attention with one window per query tile (use_tile_attention).
-# 2026-12-31: that tile attention in CUDA C kernels, with an INT8 KV cache and, for INT8
-# linear layers, the rest of a block fused around it (_tile_kernels.py). The temporal rows of
-# the rotary table are taken without waiting for the GPU (same values).
+# attention with one window per query tile.
+# 2026-12-31: that tile attention in CUDA C kernels, with an INT8 KV cache (_tile_kernels.py).
+# The temporal rows of the rotary table are taken without waiting for the GPU (same values).
+# 2027-01-02: for the tile attention whole blocks are made anew (fuse_blocks, _fused_blocks.py),
+# of INT8 products that do all the work between them. Imports less, because that took 2
+# seconds: the layers from diffusers are in _diffusers.py, its mixins are gone, flex_attention
+# is imported where it is used, and the RoPE tables are not computed on the meta device.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,49 +27,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import logging
 import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.loaders import FromOriginalModelMixin, PeftAdapterMixin
-from diffusers.models._modeling_parallel import (
-    ContextParallelInput,
-    ContextParallelOutput,
-)
-from diffusers.models.attention import (
-    AttentionMixin,
-    AttentionModuleMixin,
+
+from refvsr_inference.models.wan._diffusers import (
+    ConfigMixin,
     FeedForward,
-)
-from diffusers.models.cache_utils import CacheMixin
-from diffusers.models.embeddings import (
+    FP32LayerNorm,
     PixArtAlphaTextProjection,
     TimestepEmbedding,
     Timesteps,
     get_1d_rotary_pos_embed,
+    register_to_config,
 )
-from diffusers.models.modeling_utils import ModelMixin
-from diffusers.models.normalization import FP32LayerNorm
-from diffusers.utils import logging
-from diffusers.utils.torch_utils import maybe_allow_in_graph
-from torch.nn.attention.flex_attention import (
-    BlockMask,
-    create_block_mask,
-)
-from torch.nn.attention.flex_attention import (
-    flex_attention as _flex_attention,
-)
-
 from refvsr_inference.models.wan._tile_kernels import TileKernels
 from refvsr_inference.models.wan.spatial_attention import SpatialAttentionSpec, spatial_attention
 
-logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
+if TYPE_CHECKING:
+    from torch.nn.attention.flex_attention import BlockMask
+
+logger = logging.getLogger(__name__)
 
 _compiled_flex_attention = None
 
@@ -130,7 +120,6 @@ class WanStreamingRotaryEmbedding:
     query: tuple[torch.Tensor, torch.Tensor] | None
     key: tuple[torch.Tensor, torch.Tensor] | None
     frame_index: int
-    tiles: TileKernels | None = None  # with tile attention, instead of the two tables
 
 
 @dataclass
@@ -138,7 +127,6 @@ class WanCrossAttentionKVCache:
     """Projected text keys and values shared by all matching streaming samples."""
 
     key_value: tuple[torch.Tensor, torch.Tensor] | None = None
-    terms: SimpleNamespace | None = None  # WanTransformerBlock._fixed_terms, with tile attention
 
 
 @dataclass
@@ -218,20 +206,6 @@ class WanAttnProcessor:
         self_attn_cache: WanSelfAttentionKVCache | None = None,
         cross_attn_cache: WanCrossAttentionKVCache | None = None,
     ) -> torch.Tensor:
-        if attn.tile_attention and self_attn_cache is not None:
-            # With INT8 linear layers WanTransformerBlock._forward_tiles does this and more.
-            projections = torch.cat(_get_qkv_projections(attn, hidden_states, None), dim=-1)
-            projections = projections.flatten(0, 1).to(torch.bfloat16)
-            heads = projections.float().unflatten(-1, (3 * attn.heads, -1))
-            torch.linalg.vecdot(heads, heads, out=rotary_emb.tiles.squares)
-            output = rotary_emb.tiles(
-                projections,
-                self_attn_cache,
-                *(norm.weight.float() for norm in (attn.norm_q, attn.norm_k)),
-            )
-            values = output.values.unflatten(1, (attn.heads, -1)).float()
-            values = (values * output.scales[:, :, None]).view(hidden_states.shape)
-            return attn.to_out[1](attn.to_out[0](values.type_as(hidden_states)))
         if cross_attn_cache is None:
             query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
             key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
@@ -348,7 +322,9 @@ def _run_flex_attention(
     else:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="flex_attention called without torch.compile")
-            hidden_states = _flex_attention(
+            from torch.nn.attention.flex_attention import flex_attention
+
+            hidden_states = flex_attention(
                 query=query, key=key, value=value, block_mask=block_mask
             )
 
@@ -360,15 +336,19 @@ def _get_cuda_flex_attention():
     # Let an outer compiled transformer block capture FlexAttention directly.
     # The standalone compiled kernel remains the eager-model fallback.
     if torch.compiler.is_compiling():
-        return _flex_attention
+        from torch.nn.attention.flex_attention import flex_attention
+
+        return flex_attention
     return _get_compiled_flex_attention()
 
 
 def _get_compiled_flex_attention():
     global _compiled_flex_attention
     if _compiled_flex_attention is None:
+        from torch.nn.attention.flex_attention import flex_attention
+
         _compiled_flex_attention = torch.compile(
-            _flex_attention,
+            flex_attention,
             dynamic=False,
             mode="max-autotune-no-cudagraphs",
         )
@@ -422,11 +402,9 @@ def _validate_attention_config(
         )
 
 
-class WanAttention(torch.nn.Module, AttentionModuleMixin):
-    _default_processor_cls = WanAttnProcessor
-    _available_processors = [WanAttnProcessor]
+class WanAttention(torch.nn.Module):
+    fused_projections = False
     int8_attention = False  # set by WanTransformer3DModel.use_int8_attention
-    tile_attention = False  # set by WanTransformer3DModel.use_tile_attention
 
     def __init__(
         self,
@@ -465,7 +443,7 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
         else:
             self.is_cross_attention = cross_attention_dim_head is not None
 
-        self.set_processor(processor)
+        self.processor = processor
 
     def fuse_projections(self):
         if getattr(self, "fused_projections", False):
@@ -560,13 +538,11 @@ class WanTimeTextImageEmbedding(nn.Module):
     ):
         super().__init__()
 
-        self.timesteps_proj = Timesteps(
-            num_channels=time_freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0
-        )
+        self.timesteps_proj = Timesteps(num_channels=time_freq_dim)
         self.time_embedder = TimestepEmbedding(in_channels=time_freq_dim, time_embed_dim=dim)
         self.act_fn = nn.SiLU()
         self.time_proj = nn.Linear(dim, time_proj_dim)
-        self.text_embedder = PixArtAlphaTextProjection(text_embed_dim, dim, act_fn="gelu_tanh")
+        self.text_embedder = PixArtAlphaTextProjection(text_embed_dim, dim)
 
     def forward(
         self,
@@ -616,14 +592,7 @@ class WanRotaryPosEmbed(nn.Module):
         freqs_sin = []
 
         for dim in [t_dim, h_dim, w_dim]:
-            freq_cos, freq_sin = get_1d_rotary_pos_embed(
-                dim,
-                max_seq_len,
-                theta,
-                use_real=True,
-                repeat_interleave_real=True,
-                freqs_dtype=freqs_dtype,
-            )
+            freq_cos, freq_sin = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype)
             freqs_cos.append(freq_cos)
             freqs_sin.append(freq_sin)
 
@@ -692,7 +661,6 @@ class WanRotaryPosEmbed(nn.Module):
         return freqs_cos, freqs_sin
 
 
-@maybe_allow_in_graph
 class WanTransformerBlock(nn.Module):
     int8_linear = False  # set by _int8_linear.quantize_block
 
@@ -732,7 +700,7 @@ class WanTransformerBlock(nn.Module):
         )
 
         # 3. Feed-forward
-        self.ffn = FeedForward(dim, inner_dim=ffn_dim, activation_fn="gelu-approximate")
+        self.ffn = FeedForward(dim, ffn_dim)
         self.norm3 = FP32LayerNorm(dim, eps, elementwise_affine=False)
 
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
@@ -770,55 +738,6 @@ class WanTransformerBlock(nn.Module):
             return add_gated(hidden_states, output, gate)
         return (hidden_states.float() + output.float() * gate).type_as(hidden_states)
 
-    def _fixed_terms(self, temb, prompt):
-        """What _forward_tiles needs besides the INT8 weights, for the fixed conditioning
-        ``temb``: factor and shift of the LayerNorms, and the gates as part of the scales and
-        biases of the layers before them; and of the fixed ``prompt`` (its key and value)."""
-
-        def gated(layer, gate):
-            return {"weight_scale": layer.weight_scale * gate, "bias": layer.bias.float() * gate}
-
-        def own(norm):
-            return norm.weight.to(torch.float32, copy=True)
-
-        terms = (self.scale_shift_table.unsqueeze(0) + temb.float()).view(6, -1)
-        shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = terms
-        attention, norm = self.attn1, self.norm2
-        return SimpleNamespace(
-            norm1=(self.norm1.eps, 1 + scale, shift),
-            query_norm=own(attention.norm_q),
-            key_norm=own(attention.norm_k),
-            out1=gated(attention.to_out[0], gate),
-            norm2=(norm.eps, own(norm), norm.bias.to(torch.float32, copy=True)),
-            prompt=TileKernels.cross_terms(*(part[0] for part in prompt), self.attn2.norm_q.weight),
-            norm3=(self.norm3.eps, 1 + ffn_scale, ffn_shift),
-            out3=gated(self.ffn.net[2], ffn_gate),
-        )
-
-    def _forward_tiles(self, hidden_states, tiles, self_attn_cache, cross_attn_cache):
-        """forward() of a streaming frame with INT8 linear layers and tile attention: the
-        modulations, gates and residuals are part of the products around them."""
-        from ._int8_linear import quantize
-
-        terms, attention, cross = cross_attn_cache.terms, self.attn1, self.attn2
-        x, dtype = hidden_states.flatten(0, 1), hidden_states.dtype
-        projections = attention.to_qkv.multiply(
-            *quantize(x, layer_norm=terms.norm1), squares=tiles.squares
-        )
-        output = tiles(projections, self_attn_cache, terms.query_norm, terms.key_norm)
-        x = attention.to_out[0].multiply(output, dtype=dtype, residual=x, **terms.out1)
-
-        query = cross.to_q.multiply(
-            *quantize(x, layer_norm=terms.norm2), squares=tiles.query_squares
-        )
-        output = tiles.cross(query, terms.prompt)
-        x = cross.to_out[0].multiply(output, dtype=dtype, residual=x)
-
-        expand, _, contract = self.ffn.net
-        hidden = expand.multiply(*quantize(x, layer_norm=terms.norm3))
-        x = contract.multiply(*quantize(hidden), dtype=dtype, residual=x, **terms.out3)
-        return x.view(hidden_states.shape)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -837,17 +756,7 @@ class WanTransformerBlock(nn.Module):
                 encoder_hidden_states,
                 cross_attn_cache,
             )
-            if self.int8_linear and self.attn1.tile_attention:
-                cross_attn_cache.terms = self._fixed_terms(temb, cross_attn_cache.key_value)
-                cross_attn_cache.key_value = None  # 6 MB a block
             return hidden_states
-
-        if cross_attn_cache is not None and cross_attn_cache.terms is not None:
-            if hidden_states.shape[0] != 1:
-                raise ValueError("Wan's tile attention takes one video at a time.")
-            return self._forward_tiles(
-                hidden_states, rotary_emb.tiles, self_attn_cache, cross_attn_cache
-            )
 
         assert temb.ndim == 4
         # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
@@ -895,14 +804,7 @@ class WanTransformerBlock(nn.Module):
         return hidden_states
 
 
-class WanTransformer3DModel(
-    ModelMixin,
-    ConfigMixin,
-    PeftAdapterMixin,
-    FromOriginalModelMixin,
-    CacheMixin,
-    AttentionMixin,
-):
+class WanTransformer3DModel(nn.Module, ConfigMixin):
     r"""
     A Transformer model for video-like data used in the Wan model.
 
@@ -936,37 +838,6 @@ class WanTransformer3DModel(
         add_img_emb (`bool`, defaults to `False`):
             Whether to use img_emb.
     """
-
-    _supports_gradient_checkpointing = True
-    _skip_layerwise_casting_patterns = ["patch_embedding", "condition_embedder", "norm"]
-    _no_split_modules = ["WanTransformerBlock"]
-    _keep_in_fp32_modules = [
-        "time_embedder",
-        "scale_shift_table",
-        "norm1",
-        "norm2",
-        "norm3",
-    ]
-    _keys_to_ignore_on_load_unexpected = ["norm_added_q"]
-    _repeated_blocks = ["WanTransformerBlock"]
-    _cp_plan = {
-        "rope": {
-            0: ContextParallelInput(split_dim=1, expected_dims=4, split_output=True),
-            1: ContextParallelInput(split_dim=1, expected_dims=4, split_output=True),
-        },
-        "blocks.0": {
-            "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        # Reference: https://github.com/huggingface/diffusers/pull/12909
-        # We need to disable the splitting of encoder_hidden_states because the image_encoder
-        # (Wan 2.1 I2V) consistently generates 257 tokens for image_embed. This causes the shape
-        # of encoder_hidden_states—whose token count is always 769 (512 + 257) after concatenation
-        # —to be indivisible by the number of devices in the CP.
-        "proj_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
-        "": {
-            "timestep": ContextParallelInput(split_dim=1, expected_dims=2, split_output=False),
-        },
-    }
 
     @register_to_config
     def __init__(
@@ -1037,7 +908,8 @@ class WanTransformer3DModel(
         out_channels = out_channels or in_channels
 
         # 1. Patch & position embedding
-        self.rope = WanRotaryPosEmbed(attention_head_dim, patch_size, rope_max_seq_len)
+        with torch.device("cpu"):  # its tables are not in the checkpoint
+            self.rope = WanRotaryPosEmbed(attention_head_dim, patch_size, rope_max_seq_len)
         self.patch_embedding = nn.Conv3d(
             in_channels, inner_dim, kernel_size=patch_size, stride=patch_size
         )
@@ -1070,8 +942,8 @@ class WanTransformer3DModel(
         self.proj_out = nn.Linear(inner_dim, out_channels * math.prod(patch_size))
         self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
 
-        self.gradient_checkpointing = False
         self._block_causal_mask_cache: dict[tuple, BlockMask] = {}
+        self.fused_timestep: float | None = None  # see fuse_blocks
         self._tiles: TileKernels | None = None
 
     @property
@@ -1257,6 +1129,8 @@ class WanTransformer3DModel(
                 allowed = allowed & in_space
             return allowed | same_padding_token
 
+        from torch.nn.attention.flex_attention import create_block_mask
+
         return create_block_mask(
             block_causal_mask,
             B=None,
@@ -1274,22 +1148,39 @@ class WanTransformer3DModel(
         Set it before a stream starts: its KV cache then holds V in FP16."""
         for block in self.blocks:
             block.attn1.int8_attention = enabled
-            block.attn1.tile_attention = False
 
-    def use_tile_attention(self) -> None:
-        """After use_int8_attention: tiles of 8 x 16 queries share the keys they read
-        (_tile_kernels.py), and the KV cache is INT8 as well. Set it before a stream starts."""
-        if not all(block.attn1.int8_attention for block in self.blocks):
-            raise ValueError("Wan's tile attention needs its INT8 attention.")
+    def fuse_blocks(self, timestep: float):
+        """A function that makes FusedBlocks of this model's blocks, on the GPU and in their
+        order: INT8 linear layers, and tiles of 8 x 16 queries that share the keys they read
+        (_fused_blocks.py, _tile_kernels.py), for this timestep and the model's prompt."""
+        from ._fused_blocks import FusedBlock
+
         if not TileKernels.supports(self):
             raise ValueError("Wan's tile attention does not fit this model.")
-        for block in self.blocks:
-            block.attn1.tile_attention = True
+        self.fused_timestep = float(timestep)
+        device = self.prompt_embeds.device
+        _, temb, prompt = self._embed_conditioning(
+            torch.full((1, 1), self.fused_timestep, device=device), self.prompt_embeds
+        )
+        temb = temb.reshape(6, -1).float()
+        prompt = torch.unique(prompt[0], dim=0, return_counts=True)
+        before = None
+
+        def fuse(block):
+            nonlocal before
+            fused = FusedBlock(block, temb, prompt)
+            if before is not None:
+                before.copy_(fused.project.input_factor)
+            before = fused.contract.factors
+            return fused
+
+        return fuse
 
     def _tile_kernels(self, height, width, device) -> TileKernels:
         tiles = self._tiles
         if tiles is None or (tiles.grid, tiles.device) != ((height, width), device):
-            self._tiles = tiles = TileKernels(height, width, self.config.eps, device)
+            config = self.config
+            self._tiles = tiles = TileKernels(height, width, config.ffn_dim, config.eps, device)
         return tiles
 
     def build_lq_proj(self):
@@ -1435,6 +1326,10 @@ class WanTransformer3DModel(
                 self.config.num_attention_heads * self.config.attention_head_dim,
             )
         )
+        if self.fused_timestep is not None:  # all of it is in the blocks' weights
+            if not bool((timestep == self.fused_timestep).all()):
+                raise ValueError("Wan's blocks were made for another timestep.")
+            return hidden_states
         for index, block in enumerate(self.blocks):
             empty_hidden_states = block(
                 empty_hidden_states,
@@ -1445,6 +1340,62 @@ class WanTransformer3DModel(
                 precompute_cross_attention_only=True,
             )
         return hidden_states
+
+    def _embed(self, hidden_states, lq_videos, use_lq_condition=True):
+        """The tokens [B, T, C] of the latents, plus those of the input frames."""
+        hidden_states = self.patch_embedding(hidden_states)
+        hidden_states = hidden_states.flatten(2).transpose(1, 2)
+        if use_lq_condition:
+            if lq_videos is None:
+                raise ValueError("lq_videos is required when use_lq_condition=True.")
+            hidden_states = hidden_states + self.lq_proj(lq_videos)
+        # The embeddings are transposed views; without this every block would keep
+        # that layout, which the fused kernels do not take (same values).
+        return hidden_states.contiguous()
+
+    def _unpatchify(self, hidden_states, temb, grid):
+        """Output norm and projection, and the latents of ``grid`` (frames, height, width)."""
+        assert temb.ndim == 3
+        # batch_size, seq_len, inner_dim (wan 2.2 ti2v)
+        shift, scale = (
+            self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)
+        ).chunk(2, dim=2)
+        shift = shift.squeeze(2)
+        scale = scale.squeeze(2)
+
+        # Move the shift and scale tensors to the same device as hidden_states.
+        # When using multi-GPU inference via accelerate these will be on the
+        # first device rather than the last device, which hidden_states ends up
+        # on.
+        shift = shift.to(hidden_states.device)
+        scale = scale.to(hidden_states.device)
+
+        hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(
+            hidden_states
+        )
+        hidden_states = self.proj_out(hidden_states)
+
+        hidden_states = hidden_states.reshape(
+            hidden_states.shape[0], *grid, *self.config.patch_size, -1
+        )
+        hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
+        return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
+
+    def _forward_fused(self, lq_videos, latents, streaming_state):
+        """forward() of a streaming frame after fuse_blocks()."""
+        if latents.shape[0] != 1:
+            raise ValueError("Wan's tile attention takes one video at a time.")
+        if streaming_state.conditioning_cache is None:
+            raise RuntimeError("Streaming conditioning was not prepared.")
+        grid = tuple(size // patch for size, patch in zip(latents.shape[2:], self.config.patch_size))
+        tokens = self._embed(latents, lq_videos)
+        tiles = self._tile_kernels(*grid[1:], latents.device)
+        tiles.begin(tokens[0], streaming_state.frame_index, self.blocks[0])
+        for block, cache in zip(self.blocks, streaming_state.block_caches, strict=True):
+            block(tiles, self_attn_cache=cache)
+        tokens = tiles.end(tokens.dtype)[None]
+        streaming_state.frame_index += 1
+        return self._unpatchify(tokens, streaming_state.conditioning_cache.temb, grid)
 
     def forward(
         self,
@@ -1498,37 +1449,27 @@ class WanTransformer3DModel(
             frame = streaming_state.frame_index
             window = streaming_state.block_caches[0].window_size
             valid_frames = min(frame + 1, window)
+            if self.fused_timestep is not None:
+                return self._forward_fused(lq_videos, hidden_states, streaming_state)
             training_frames = int((self.config.temporal_rope or {}).get("training_frames", 8))
             origin = max(0, frame - training_frames + 1)
             # Physical slots are stable; RoPE follows the true frame occupying each slot.
             frame_ids = tuple(frame - ((frame - slot) % window) for slot in range(valid_frames))
-            if self.blocks[0].attn1.tile_attention:
-                tiles = self._tile_kernels(post_patch_height, post_patch_width, hidden_states.device)
-                rotary_emb = WanStreamingRotaryEmbedding(None, None, frame, tiles.start(frame))
-            else:
-                rotary_emb = WanStreamingRotaryEmbedding(
-                    query=self.rope.for_positions(
-                        post_patch_height, post_patch_width, (frame - origin,)
-                    ),
-                    key=self.rope.for_positions(
-                        post_patch_height,
-                        post_patch_width,
-                        tuple(index - origin for index in frame_ids),
-                    ),
-                    frame_index=frame,
-                )
+            rotary_emb = WanStreamingRotaryEmbedding(
+                query=self.rope.for_positions(
+                    post_patch_height, post_patch_width, (frame - origin,)
+                ),
+                key=self.rope.for_positions(
+                    post_patch_height,
+                    post_patch_width,
+                    tuple(index - origin for index in frame_ids),
+                ),
+                frame_index=frame,
+            )
         else:
             rotary_emb = self.rope(hidden_states)
 
-        hidden_states = self.patch_embedding(hidden_states)
-        hidden_states = hidden_states.flatten(2).transpose(1, 2)
-        if use_lq_condition:
-            if lq_videos is None:
-                raise ValueError("lq_videos is required when use_lq_condition=True.")
-            hidden_states = hidden_states + self.lq_proj(lq_videos)
-        # The embeddings are transposed views; without this every block would keep
-        # that layout, which the fused kernels do not take (same values).
-        hidden_states = hidden_states.contiguous()
+        hidden_states = self._embed(hidden_states, lq_videos, use_lq_condition)
         block_mask = None
         if streaming_state is None:
             block_mask = self._get_block_causal_attention_mask(
@@ -1542,7 +1483,6 @@ class WanTransformer3DModel(
         if (
             streaming_state is not None
             and self.spatial_window is not None
-            and rotary_emb.tiles is None
         ):
             wh, ww = self.spatial_window
             if wh < post_patch_height or ww < post_patch_width:
@@ -1559,6 +1499,8 @@ class WanTransformer3DModel(
                 if hidden_states.is_cuda and self.config.spatial_attention_backend == "triton":
                     block_mask = spec
                 else:
+                    from torch.nn.attention.flex_attention import create_block_mask
+
                     block_mask = create_block_mask(
                         spec.mask_mod(),
                         B=None,
@@ -1591,85 +1533,34 @@ class WanTransformer3DModel(
         extract_layer_set = set(extract_layers or ())
         last_extract_layer = max(extract_layer_set, default=None)
         extracted_hidden_states: list[torch.Tensor] = []
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
+        for index, block in enumerate(self.blocks):
+            self_attn_cache = (
+                streaming_state.block_caches[index] if streaming_state is not None else None
+            )
+            cross_attn_cache = None
             if streaming_state is not None:
-                raise RuntimeError(
-                    "Streaming inference is incompatible with gradient checkpointing."
-                )
-            for index, block in enumerate(self.blocks):
-                hidden_states = self._gradient_checkpointing_func(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    timestep_proj,
-                    rotary_emb,
-                    block_mask,
-                )
-                if index in extract_layer_set:
-                    extracted_hidden_states.append(hidden_states)
-                if last_extract_layer is not None and index >= last_extract_layer:
-                    break
-        else:
-            for index, block in enumerate(self.blocks):
-                self_attn_cache = (
-                    streaming_state.block_caches[index] if streaming_state is not None else None
-                )
-                cross_attn_cache = None
-                if streaming_state is not None:
-                    assert streaming_state.conditioning_cache is not None
-                    cross_attn_cache = streaming_state.conditioning_cache.cross_attention_caches[
-                        index
-                    ]
-                hidden_states = block(
-                    hidden_states,
-                    encoder_hidden_states,
-                    timestep_proj,
-                    rotary_emb,
-                    block_mask,
-                    self_attn_cache,
-                    cross_attn_cache,
-                )
-                if index in extract_layer_set:
-                    extracted_hidden_states.append(hidden_states)
-                if last_extract_layer is not None and index >= last_extract_layer:
-                    break
+                assert streaming_state.conditioning_cache is not None
+                cross_attn_cache = streaming_state.conditioning_cache.cross_attention_caches[index]
+            hidden_states = block(
+                hidden_states,
+                encoder_hidden_states,
+                timestep_proj,
+                rotary_emb,
+                block_mask,
+                self_attn_cache,
+                cross_attn_cache,
+            )
+            if index in extract_layer_set:
+                extracted_hidden_states.append(hidden_states)
+            if last_extract_layer is not None and index >= last_extract_layer:
+                break
 
         if extract_layers is not None:
             return extracted_hidden_states
 
-        # 5. Output norm, projection & unpatchify
-        assert temb.ndim == 3
-        # batch_size, seq_len, inner_dim (wan 2.2 ti2v)
-        shift, scale = (
-            self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)
-        ).chunk(2, dim=2)
-        shift = shift.squeeze(2)
-        scale = scale.squeeze(2)
-
-        # Move the shift and scale tensors to the same device as hidden_states.
-        # When using multi-GPU inference via accelerate these will be on the
-        # first device rather than the last device, which hidden_states ends up
-        # on.
-        shift = shift.to(hidden_states.device)
-        scale = scale.to(hidden_states.device)
-
-        hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(
-            hidden_states
+        output = self._unpatchify(
+            hidden_states, temb, (post_patch_num_frames, post_patch_height, post_patch_width)
         )
-        hidden_states = self.proj_out(hidden_states)
-
-        hidden_states = hidden_states.reshape(
-            batch_size,
-            post_patch_num_frames,
-            post_patch_height,
-            post_patch_width,
-            p_t,
-            p_h,
-            p_w,
-            -1,
-        )
-        hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
-        output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
         if streaming_state is not None:
             streaming_state.frame_index += post_patch_num_frames

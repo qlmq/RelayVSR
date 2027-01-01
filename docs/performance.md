@@ -118,7 +118,8 @@ The estimate for a plan is
 
 ```text
 Wan outside the blocks and Flash             0.29 GiB
-+ resident blocks' weights                   0.305 GiB each (0.153 with --wan-linear int8)
++ resident blocks' weights                   0.305 GiB each (0.153 with --wan-linear int8,
+                                               0.131 with --wan-attention-range tile too)
 + resident blocks' KV caches                 tokens per frame × 49,152 bytes each
                                                (24,672 with --wan-attention-range tile)
 + two weight slots (if any block streams)    2 × a block's weights
@@ -301,6 +302,22 @@ On 2026-12-31 (also bit-identical, av1_nvenc, 140 frames at 1080p and 80 at 4K, 
 - **Color conversion and encoding on two threads** instead of one, and without a copy of
   the RGB frame, which took longer than the conversion itself.
 
+On 2027-01-02 a run starts sooner (also bit-identical; whole runs with av1_nvenc, 2 rounds;
+with the `int8` options 0.3 and 0.7 s of it are faster windows):
+
+| Output | Options | Frames | Before | After |
+|---|---|---|---|---|
+| 1080p | default | 140 | 23 s | 17 s |
+| 4K | default | 80 | 36 s | 33 s |
+| 1080p | four `int8`, both `tile`, `reuse` | 140 | 16 s | 9 s |
+| 4K | four `int8`, both `tile`, `reuse` | 140 | 25 s | 16 s |
+
+- **Weights from the file straight to the GPU**, in pieces of 8 MB by 8 threads, instead of
+  through the RAM, which held all 10 GB of them meanwhile. The layers are no longer filled
+  with random numbers first.
+- **Without diffusers and accelerate**, which took 2 s to import: the few layers that Wan uses of
+  diffusers are in `refvsr_inference/models/wan/_diffusers.py`.
+
 ## INT8 local attention
 
 `--flash-attention int8` trades a slight change of the output for speed. Flash's
@@ -365,7 +382,7 @@ Interleaved runs (80 frames, window medians over 3 rounds, libx264):
 
 At 4K output `auto` still streams the weights of all 30 blocks, but one more
 block's KV cache stays on the GPU, and the page-locked memory falls from 11.0
-to 6.1 GiB. Loading takes about 0.5 s longer (the quantization).
+to 6.1 GiB.
 
 Against the `bf16` output (480×270 → 1080p, 241 frames), the difference is
 50.1 dB PSNR on average (41.5 dB for the worst frame) and SSIM 0.9981; with
@@ -527,128 +544,122 @@ clips the differences are hard to see. A smaller range for the keyframes than
 A program of the attention kernels computes a tile of neighboring queries. With one
 window per query it reads the union of their windows and masks most of it: `medium`
 reads 31×40 keyframe tokens for the 24×24 a query uses. With the `tile` ranges all
-queries of a tile read the same tokens:
+queries of a tile of 8×16 tokens read the same tokens:
 
-| | Tile | It reads | A query sees | Kernel at 1080p / 4K | With one window per query |
-|---|---|---|---|---|---|
-| Flash, keyframes | 8×16 | 24×32 | all of them | 0.23 / 0.82 ms in all | `medium` 0.63 / 2.2, `narrow` 0.47 / 1.6 ms |
-| Flash, video frames | 8×16 | 16×24 | those in its trained 24 columns | | |
-| Wan, 4 keyframes | 8×16 | 24×48 | those in its trained 22×40 window | 0.61 / 2.1 ms | 1.41 / 5.2 ms |
+| | It reads | A query sees | Kernel at 1080p / 4K | With one window per query |
+|---|---|---|---|---|
+| Flash, each keyframe | 384–768 tokens | all of them | 0.16 / 0.64 ms in all | `medium` 0.63 / 2.2, `narrow` 0.47 / 1.6 ms |
+| Flash, each video frame | 128–768 tokens | those in its trained 24 columns | | |
+| Wan, 4 keyframes | 1792, 1152, 640 and 640 tokens | those in its trained 22×40 window | 0.5 / 1.8 ms | 1.41 / 5.2 ms |
 
+- **Every layer of Flash has an area of its own** (since 2027-01-02; before, all had 24×32
+  tokens of a keyframe and 16×24 of a video frame). They need very different ones: the second
+  and the third hardly use the previous frame, and the third gains the most from more of the
+  current one. Each area was made smaller where that changed the output the least, and larger where
+  it brought it closest to that of the trained windows: 20% fewer tokens in all, and a closer
+  output. In the last two layers smaller keyframe areas did not change the PSNR, but
+  cost 1 to 2% of the detail; they kept theirs.
 - In Flash every second layer moves the tiles by half their size, so that their edges
   do not add up in the output. In Wan that made no clear difference.
+- **Wan reads all that its queries' windows have in the current keyframe**, and only the nearest
+  tokens in the earlier ones, which get little weight (since 2027-01-02; before, 24×48 in all
+  four). Its latents are 26 dB from those of the default now, and were 24; reading everything
+  in the earlier ones too would make that 28 to 29 dB for 6 to 8% more time.
 - `--flash-overlap reuse` skips the overlap frame altogether: the new window takes over
   the video keys and values of the last one. They were computed from the same frame,
   with the last window's keyframes.
 
-Since 2026-12-31 both ranges run in CUDA C kernels written for them
-(`refvsr_inference/kernels`, started by `refvsr_inference/models/flash/_frame_kernels.py`
-and `refvsr_inference/models/wan/_tile_kernels.py`) instead of Triton ones:
+Both ranges run in CUDA C kernels written for them (`refvsr_inference/kernels`, started by
+`refvsr_inference/models/flash/_frame_kernels.py`, `refvsr_inference/models/wan/_tile_kernels.py`
+and `refvsr_inference/models/wan/_fused_blocks.py`) instead of Triton ones:
 
 - **Compiled for the GPU at the first run**, with the NVRTC library that PyTorch installs,
-  and kept in Triton's cache. With an empty cache a run of 70 frames at 1080p takes 26 s
-  instead of 42 (its first window 9 instead of 23 s); after that both take 16 s. The kernels
-  need an RTX 30 series GPU or later (compute capability 8.0).
+  and kept in Triton's cache. That takes one second. The kernels need an RTX 30 series GPU or
+  later (compute capability 8.0).
 - **The processors do not wait for each other:** a block stays on each and takes one tile
-  after another, the most work first, and the next keys and values arrive while its warps
-  work on the present ones.
+  after another, the most work first, and the next keys and values, or the next piece of the
+  weights, arrive while its warps work on the present ones.
 - **Flash is INT8 from end to end:** the ten layers, also for the keyframes, and the pixel head
   up to the finished 8/16-bit RGB. Normalization, rotary embedding, quantization, SwiGLU and
   residuals are part of the products' kernels, and from one kernel to the next the tokens
   stay in the order in which the registers hold them. What a layer remembers of a frame
   is INT8 too, and is not rotated again: for the next frame the queries turn back instead.
-- **Wan's KV cache is INT8,** half the size: at 4K 5.6 instead of 11.2 GiB for all blocks, so
-  much less of Wan has to stay in CPU memory (3.5 instead of 9.8 GiB with NVENC), and a run needs
-  about 23 instead of 29 GiB of virtual memory.
-- **Wan's cross-attention:** of the prompt's 512 tokens, 450 are padding with the same key and
-  value. One key with their weight stands for them: 0.04 instead of 0.18 ms at 1080p.
+  Only the convolutions of its two encoders are PyTorch's.
+- **What stands between two of Wan's layers is part of their products** (since 2027-01-02):
+  LayerNorm, modulation, gate, residual and the quantization for the next layer happen in
+  the registers of the product before or after them, and only the hidden state and INT8 rows
+  go through the GPU's memory. What is the same for every frame is in the weights: the
+  modulation, as Wan runs at a single timestep, and the prompt. The cross-attention multiplies
+  its weights straight by the prompt's values times the output layer's weights, and one of the
+  prompt's 512 tokens stands for the 450 that are padding. A Hadamard transform of each 8
+  channels before the quantization spreads the largest values. A keyframe takes 83 ms at
+  1080p and 332 ms at 4K, instead of 98 and 384 ms before, and 136 ms at 1080p with the two
+  `int8` options alone.
+- **Wan's KV cache is INT8,** half the size: at 4K 5.6 instead of 11.2 GiB for all blocks. So
+  much less of Wan has to stay in CPU memory: with NVENC at 4K 2.5 GiB, or 3.5 GiB when other
+  programs use 2 GiB of GPU memory, instead of 14 and 15 GiB without options.
 
-GPU time of a window of 23 frames, in ms:
+GPU time of a window of 15 frames, in ms (av1_nvenc; "before" is the version of 2026-12-31, with
+the same options):
 
 | | 1080p before | after | 4K before | after |
 |---|---|---|---|---|
-| Attention in Flash and Wan | 110 | 73 | 395 | 259 |
-| INT8 products in Flash and Wan | 133 | 132 | 500 | 501 |
-| What is between them, convolutions, pixels, NVENC's kernels | 105 | 48 | 483 | 208 |
-| Copies (Wan's weights and KV caches, frames) | 20 | 19 | 541 | 232 |
-| Total | 367 | 271 | 1918 | 1201 |
+| Wan: INT8 products (after: with the work between them) | 73 | 62 | 276 | 244 |
+| Wan: attention | 20 | 16 | 72 | 55 |
+| Flash: INT8 products | 40 | 42 | 149 | 149 |
+| Flash: attention | 33 | 25 | 126 | 102 |
+| The rest: between the products, convolutions | 23 | 16 | 90 | 58 |
+| NVENC's own kernels (not in every window) | 8 | 8 | 56 | 22 |
+| Copies (Wan's weights and KV caches, frames) | 12 | 11 | 220 | 179 |
+| Total (copies and kernels overlap) | 208 | 180 | 989 | 808 |
+| The window | 203 | 173 | 740 | 627 |
 
-Time per frame after the first window, medians of interleaved runs (140 frames, 2 rounds;
-one for libx264 at 4K and for 1920×1080 input) with the four `int8` options and
-`--window-size 24 --flash-attention-range tile --wan-attention-range tile --flash-overlap reuse`.
-"Before" is the version of 2026-12-24 with the same options. av1_nvenc ran with `p7`, `uhq`
-and CQ 20, libx264 with `slow`, CRF 16 and tune `film`:
+Time per frame after the first window, medians of runs in turns (960×540 input, 140 frames, 2
+rounds) with the four `int8` options, both `tile` ranges and `--flash-overlap reuse`. av1_nvenc ran
+with `p7`, `uhq` and CQ 20; the GPU peak is the whole GPU's, with 1.2 GiB used by other programs:
 
-| Input → output | Codec | Before | After | GPU peak before | after |
+| `--window-size` | Output | 2026-12-24 | 2026-12-31 | 2027-01-02 | GPU peak |
 |---|---|---|---|---|---|
-| 960×540 → 1280×720 | av1_nvenc | 13.6 ms | 6.7 ms (−51%) | 9.5 GiB | 8.7 GiB |
-| 960×540 → 1920×1080 | av1_nvenc | 17.2 ms | 10.9 ms (−37%) | 11.6 GiB | 9.9 GiB |
-| 960×540 → 3840×2160 | av1_nvenc | 65.8 ms | 39.3 ms (−40%) | 14.5 GiB | 13.4 GiB |
-| 1920×1080 → 3840×2160 | av1_nvenc | 67.9 ms | 40.1 ms (−41%) | 14.5 GiB | 13.3 GiB |
-| 960×540 → 1920×1080 | libx264 | 49.9 ms | 48.0 ms (−4%) | 10.8 GiB | 9.1 GiB |
-| 960×540 → 3840×2160 | libx264 | 137 ms | 124 ms (−10%) | 14.5 GiB | 13.5 GiB |
+| 16 | 1920×1080 | | 13.4 ms | 11.6 ms | 8.5 GiB |
+| 16 | 3840×2160 | | 48.8 ms | 43.5 ms | 12.0 GiB |
+| 24 | 1920×1080 | 17.2 ms | 10.8 ms | 10.1 ms | 8.5 GiB |
+| 24 | 3840×2160 | 65.8 ms | 39.5 ms | 38.0 ms | 11.9 GiB |
 
-With hevc_nvenc (`p7`, `uhq`, CQ 16) a frame takes 10.7 ms at 1080p and 39.0 ms at 4K now. The encoder is close
-to being the limit: with these settings av1_nvenc alone takes 9.4 ms at 1080p and 38 ms at 4K
-(hevc_nvenc 7.9 and 32 ms), and libx264 always is. So `--window-size 32` gains only 6% at 1080p
-(10.3 ms) and 2% at 4K (38.8 ms).
+With hevc_nvenc (`p7`, `uhq`, CQ 16) and `--window-size 16` a frame takes 11.4 ms at 1080p and 43.3 ms
+at 4K. Without options it takes 61.7 ms at 1080p and 239 ms at 4K, with the four `int8` options alone
+31.9 and 125 ms.
 
-### With the default window
-
-With `--window-size 16`, the default, Wan makes its reference frames from the same input
-frames as without any option, so the output keeps the details of the default one; a larger
-window makes others. Per frame (av1_nvenc, 140 frames, 2 rounds in turns; without options
-as measured [above](#speed-ups-with-bit-identical-output)), and against the default output on
-the seven clips below:
-
-| Options | 1080p | 4K | GPU peak | PSNR (worst frame) | Ground truth PSNR | Temporal error | Detail (worst clip) |
-|---|---|---|---|---|---|---|---|
-| none | 61.5 ms | 237 ms | 14.8 / 14.6 GiB | | | | |
-| four `int8` | 31.9 ms | 125 ms | 11.7 / 14.7 GiB | see below | | | |
-| + both `tile`, `reuse` | 13.2 ms | 49.2 ms | 9.9 / 13.4 GiB | 44.6 dB (38.2) | −0.02 dB | +1.0% | −0.3% (−1.7%) |
-| + `--window-size 24` | 11.2 ms | 39.6 ms | 9.9 / 13.4 GiB | 35.5 dB (26.2) | −0.04 dB | 0.0% | −1.5% (−4.9%) |
-
-On two of the clips (park_joy at three times its speed, old_town_cross) the PSNR against the
-default output was 46.5 and 43.5 dB with the four `int8` options, and 49.8 and 46.9 dB with
-`--dtype fp16` alone: changing only the 16-bit format already makes about half of that
-squared difference. With the 2× model the third row's was 43.7 and 41.6 dB, and its ground
-truth PSNR 0.00 and 0.08 dB above that without options.
-
-The GPU peaks are those of the whole GPU, with 2 GiB used by other programs, and from before
-`auto` counted these ([above](#when-other-programs-use-the-gpu)). It now stays at 13.4 and
-13.2 GiB without options, and at 12.2 GiB at 4K with the `tile` options, at the same speed.
+With `--window-size 24` the encoder is the limit: with these settings av1_nvenc alone takes 9.5 ms at
+1080p and 36 to 38 ms at 4K. Two NVENC sessions that take turns every 60 frames brought 4% at
+1080p and 7% at 4K there, and next to nothing with the default window, for up to 2.2 GiB more GPU
+memory, so there is only one. libx264 is always the limit: with `slow`, CRF 16 and tune `film` a frame takes
+48 ms at 1080p, as long as libx264 takes for it alone.
 
 ### Quality
 
 Seven 1080p clips (Xiph: pedestrian_area, sunflower, tractor, old_town_cross, park_joy,
 station2, and park_joy at three times its speed; 38 or 60 frames), downscaled to 480×270, with
-the original as ground truth, against the trained windows with the four `int8` options and
-`--window-size 24`:
+the original as ground truth. With `--window-size 16`, the default, Wan makes its reference
+frames from the same input frames as without any option, so the output keeps the details of the
+default one; a larger window makes others. All against the default output:
 
-| Both `tile`, `reuse` | PSNR (worst frame) | Ground truth PSNR | Temporal error | Detail (worst clip) |
+| Options | PSNR (worst frame) | Ground truth PSNR (worst clip) | Temporal error | Detail (worst clip) |
 |---|---|---|---|---|
-| Before | 44.0 dB (37.2) | +0.01 dB | 0.0% | −0.8% (−1.9%) |
-| After | 44.4 dB (37.1) | −0.04 dB | +0.7% | −0.7% (−1.8%) |
+| four `int8`, both `tile`, `reuse` | 46.0 dB (39.5) | +0.03 dB (−0.14) | +0.5% | −0.1% (−1.2%) |
+| the same, 2026-12-31 | 44.6 dB (38.2) | −0.02 dB (−0.18) | +1.0% | −0.3% (−1.7%) |
+| + `--window-size 24` | 35.6 dB (26.3) | +0.03 dB (−0.22) | −0.8% | −1.4% (−5.3%) |
 
-In every clip the output is now closer to that of the trained windows. With the 2× model
-(960×540 → 1080p) the ground truth PSNR went from 28.33 to 28.27 dB and the detail up by 0.3%.
-No tile pattern is visible in the output; in the difference from the trained windows' output,
-averaged over time and raised 12 times, the edges of the tiles show faintly, as before.
+On two of the clips (park_joy at three times its speed, old_town_cross) the PSNR against the
+default output is 44.8 and 42.7 dB in the first row, 46.5 and 43.5 dB with the four `int8` options
+alone, and 49.8 and 46.9 dB with `--dtype fp16` alone: changing only the 16-bit format already makes
+about half of the squared difference of INT8. With the 2× model it is 44.6 and 42.3 dB, and the
+ground truth PSNR 0.12 and 0.18 dB above that without options.
 
-Before, on nine clips (47 or 54 frames, fast pans among them), the tile ranges had been
-compared with the smaller ranges per query:
+No tile pattern is visible in the output; in the difference from the default output, averaged over
+time and raised 12 times, the edges of the tiles show faintly.
 
-| `--window-size` | Ranges | PSNR (worst frame) | Ground truth PSNR | Temporal error | Detail (worst clip) |
-|---|---|---|---|---|---|
-| 24 | `medium` | 43.2 dB (27.4) | −0.05 dB | +0.5% | −0.2% (−3.1%) |
-| 24 | both `tile`, `reuse` | 39.9 dB (29.5) | +0.05 dB | −0.5% | −1.3% (−2.6%) |
-| 32 | `narrow` | 41.8 dB (30.5) | +0.14 dB | −1.6% | −2.3% (−7.9%) |
-| 32 | both `tile`, `reuse` | 40.0 dB (32.7) | +0.05 dB | −0.5% | −1.1% (−2.0%) |
-
-Wan reads more tokens than before (24×48 instead of 22×40), but a query only sees those in its
-own window: its latents came closer to the default's that way (24.3 instead of 22.4 dB;
-with the trained windows in INT8 26.0 dB). Smaller windows for Wan (18×32, 14×24) were
-tried and dropped: 0.5 and 0.8 dB less against the ground truth.
+Smaller windows for Wan (18×32, 14×24) were tried and dropped: 0.5 and 0.8 dB less against the
+ground truth.
 
 ## Other changes that affect speed or memory
 

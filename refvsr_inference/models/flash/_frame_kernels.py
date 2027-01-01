@@ -1,16 +1,15 @@
-# Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
-# like the rest of RelayVSR (see LICENSE).
+# Added in this fork (2026-12-31; other areas 2027-01-02). Licensed under the Apache License,
+# Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Flash's transformer and pixel head in INT8, with one key area per query tile
 (FlashVSRConditionNet.use_tile_attention).
 
-The CUDA C kernels of refvsr_inference/kernels do everything after the two encoders: the ten
-layers, for the keyframes and for the frames, and the pixel head up to finished RGB. From one
-kernel to the next the tokens stay in the order in which the registers hold them (flash.cu).
+The CUDA C kernels of refvsr_inference/kernels do everything but the two encoders' convolutions:
+the ten layers, for the keyframes and for the frames, and the pixel head up to finished RGB. From
+one kernel to the next the tokens stay in the order in which the registers hold them (flash_rows.cu).
 
-The queries of 8x16 tokens share the keys of 24x32 tokens around them in each keyframe and of
-16x24 in the current and the previous frame; every other layer moves these tiles by half a
-tile, so that their edges do not add up. A query sees a video key only within the trained
-window's columns.
+The queries of a tile of 8x16 tokens share the keys around it (AREAS); every other layer moves
+these tiles by half a tile, so that their edges do not add up. A query sees a video key only
+within the trained window's columns.
 
 What a layer remembers of a frame or a keyframe, its KV plane, is INT8 too: the keys rotated
 (those of the previous frame stay at its position: the queries turn back instead) and minus
@@ -21,6 +20,8 @@ almost the same in all videos, so it comes from a neutral keyframe (zeros).
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from types import SimpleNamespace
 
 import torch
@@ -37,6 +38,37 @@ MAGIC = 12582912.0  # common.cu
 _ORDER = [
     8 * m + 2 * j + e for half in (0, 2) for j in range(4) for m in (half, half + 1) for e in (0, 1)
 ]
+
+# The keys that the queries of a tile see, in strips of 4x4 tokens (a tile is 2x4 of them): how
+# many on each side of the tile in its own rows, in the next ones above and below, and so on.
+# For each layer: in the two keyframes, in the frame itself and in the one before it. The
+# layers need very different ones: each area was made smaller where that changed the output the
+# least, and larger where it brought it closest to that of the trained windows. Smaller ones
+# for the keyframes in the last two layers cost detail (1 to 2%), although not PSNR.
+AREAS = (
+    ((2, 0), (1, 1), (1, 1)),
+    ((2, 0), (1, 1), (0,)),
+    ((3, 1, 0), (3, 2, 1), (0, 0)),
+    ((2, 1), (1, 1), (1, 1)),
+    ((2, 0), (1, 1), (1, 1)),
+    ((3, 1, 0), (1, 1), (1, 1)),
+    ((2, 0), (1, 1, 0), (1, 1)),
+    ((2, 0), (2, 1, 0), (1, 1)),
+    ((2, 2, 2), (1, 1), (1, 1)),
+    ((2, 2, 2), (1, 1), (1, 1)),
+)
+KEYFRAME = (2, 1, 0)  # of a keyframe itself, in all layers
+
+
+def strips_of(area):
+    return sum(2 * (4 + 2 * beside) for beside in area)
+
+
+MOST_STRIPS = max(strips_of(area) for areas in (*AREAS, (KEYFRAME,)) for area in areas)
+# The kernel takes 8 strips of a plane at a time.
+MOST_UNITS = max(
+    sum(-(-strips_of(area) // 8) for area in (still, still, *video)) for still, *video in AREAS
+)
 
 
 def lane_order(values, tile=128):
@@ -61,25 +93,34 @@ def int8_weights(weight, bias=None, *, tile=128):
     return pieces.reshape(outputs, inputs).contiguous(), torch.stack(table, 1).contiguous()
 
 
-def tile_items(rows, columns, shifted, still, moving):
-    """ITEMS of attend for a grid of strips, ``still`` keyframes and ``moving`` video frames."""
+def tile_items(rows, columns, shifted, areas):
+    """(ITEMS, STRIPS) of attend for a grid of strips. ``areas``: for each plane, the strips
+    that a tile reads beside itself in its own rows, in the next ones outside of it, and so on."""
 
-    def strips(top, bottom, left, right):
-        down = min(bottom, rows) - max(top, 0)
-        return max(down, 0) * max(min(right, columns) - max(left, 0), 0)
+    def area(y, x, beside):
+        return [
+            row * columns + column | column << 20
+            for row in range(max(y - len(beside) + 1, 0), min(y + 1 + len(beside), rows))
+            for out in [beside[max(y - row, row - y - 1, 0)]]
+            for column in range(max(x - out, 0), min(x + 4 + out, columns))
+        ]
 
     across = (columns + 2 * shifted + 3) // 4
-    work = []
+    work, table = [], []
     for tile in range((rows + shifted + 1) // 2 * across):
         y, x = 2 * (tile // across) - shifted, 4 * (tile % across) - 2 * shifted
-        queries = strips(y, y + 2, x, x + 4)
+        queries = len(area(y, x, (0,)))
+        seen = [area(y, x, beside) for beside in areas]
+        table += [strips + [0] * (MOST_STRIPS - len(strips)) for strips in seen + [[]] * (4 - len(seen))]
         if not queries:
             continue
         heads = HEADS // GROUPS if queries <= 4 else HEADS // GROUPS // 2  # for 16 warps
-        halves = still * -(-strips(y - 2, y + 4, x - 2, x + 6) // 4)
-        halves += moving * -(-strips(y - 1, y + 3, x - 1, x + 5) // 4)
-        work += [(halves, tile | first << 16 | heads << 20) for first in range(0, HEADS, heads)]
-    return [item for _, item in sorted(work, key=lambda pair: -pair[0])]
+        halves = sum(-(-len(strips) // 4) for strips in seen)
+        counts = sum(len(strips) << 8 * plane for plane, strips in enumerate(seen))
+        work += [
+            (-halves, tile | first << 16 | heads << 20, counts) for first in range(0, HEADS, heads)
+        ]
+    return [item for _, *item in sorted(work, key=lambda entry: entry[0])], table
 
 
 def cubic_weights(scale, a=-0.75):
@@ -100,7 +141,8 @@ class FrameKernels:
     Finished frames are RGB [height, width, 3] in uint8, or with ``deep`` in uint16 with white
     at RGB48_WHITE."""
 
-    FILES = "common.cu", "products.cu", "flash.cu", "flash_attention.cu", "flash_pixels.cu"
+    PRODUCTS = "common.cu", "flash_rows.cu", "products.cu", "flash.cu", "flash_pixels.cu"
+    ATTENTION = "common.cu", "flash_rows.cu", "flash_attention.cu"
     PART = 512  # strips of 16 tokens that the FFN takes at a time, to stay in the GPU's cache
 
     @staticmethod
@@ -127,14 +169,19 @@ class FrameKernels:
         self.scale, self.deep, self.rope = net.upscale_factor, deep, net.backbone.rope
         self.half_window = net.spatial_attention.video[1] // 2
         self.hidden = blocks[0].feed_forward.down.weight.shape[1]
+        self.encoders = [
+            [layer for layer in encoder if isinstance(layer, torch.nn.Conv2d)]
+            for encoder in (net.lr_encoder.layers, [net.condition_encoder.projection])
+        ]
         self.starts = [
-            (lane_order(encoder.norm.weight), float(encoder.norm.eps), lane_order(embedding))
-            for encoder, embedding in (
-                (net.lr_encoder, net.video_type_embedding),
-                (net.condition_encoder, net.condition_type_embedding),
+            (*map(lane_order, (layers[-1].bias, norm.weight)), float(norm.eps), lane_order(embedding))
+            for layers, norm, embedding in zip(
+                self.encoders,
+                (net.lr_encoder.norm, net.condition_encoder.norm),
+                (net.video_type_embedding, net.condition_type_embedding),
+                strict=True,
             )
         ]
-        self.neutral = net.condition_encoder.projection.bias  # what it makes of zeros
         self.layers = [self._layer(block) for block in blocks]
         self.features = int8_weights(net.spatial_head[0].weight, net.spatial_head[0].bias)
         # The outputs by row of a token's pixels, then by pixel, instead of by color.
@@ -182,12 +229,22 @@ class FrameKernels:
         rows, columns = -(-height // 4), -(-width // 4)
         self.columns, self.count = columns, rows * columns
         count, buffer = self.count, self._buffer
-        self.kernels = k = Kernels(
-            self.FILES, HIDDEN=self.hidden, FEATURES=FEATURES, HALF_WINDOW=self.half_window,
-            PARTIAL=int(height % 4 != 0 or width % 4 != 0), UPSCALE=self.scale,
-            SOFTMAX_SCALE=f"{math.log2(math.e) / math.sqrt(HEAD)}f", DEEP=int(self.deep),
-            WHITE=f"{float(RGB48_WHITE)}f",
-        )
+
+        def kernels(files, *options):
+            with torch.cuda.device(self.device):
+                return Kernels(
+                    files, options, HIDDEN=self.hidden, FEATURES=FEATURES,
+                    HALF_WINDOW=self.half_window, MOST_STRIPS=MOST_STRIPS, MOST_UNITS=MOST_UNITS,
+                    PARTIAL=int(height % 4 != 0 or width % 4 != 0), UPSCALE=self.scale,
+                    SOFTMAX_SCALE=f"{math.log2(math.e) / math.sqrt(HEAD)}f", DEEP=int(self.deep),
+                    WHITE=f"{float(RGB48_WHITE)}f",
+                )
+
+        with ThreadPoolExecutor() as pool:  # the first time takes seconds, later they are on disk
+            attention = pool.submit(kernels, self.ATTENTION)
+            # The products run faster in the order in which they are written.
+            self.kernels = k = kernels(self.PRODUCTS, "-Xptxas", "-O1")
+            attention = attention.result()
         self.processors = (torch.cuda.get_device_properties(self.device).multi_processor_count,)
 
         def rows_of(*shape):  # INT8, with a scale for each token and the last dimension
@@ -214,19 +271,23 @@ class FrameKernels:
         hidden = rows_of(part, self.hidden // 64, 16 * 64)
         taken = buffer(1, dtype=torch.int32)
 
-        def attend(shifted, still, moving):
-            items = tile_items(rows, columns, shifted, still, moving)
-            items = torch.tensor(items, dtype=torch.int32, device=self.device)
-            planes = [LATER] * (still + moving) + [None] * (4 - still - moving)
-            arguments = *q, *planes, *out, items, len(items), taken, height, width, shifted
-            shared = 4 * 16 * 1024 + 4 * (2 * 4 * HEAD + 2 * 512 + 16 * 16 + 2 * 18 * 8 + 1 + 2 * 4)
-            return k.bind("attend", self.processors, 512, arguments, shared)
+        @lru_cache(None)
+        def attend(shifted, areas):
+            items, strips = (
+                torch.tensor(table, dtype=torch.int32, device=self.device)
+                for table in tile_items(rows, columns, shifted, areas)
+            )
+            planes = [LATER] * len(areas) + [None] * (4 - len(areas))
+            arguments = *q, *planes, *out, items, strips, len(items), taken, height, width, shifted
+            shared = 4 * 16 * 1024 + 4 * (2 * 4 * HEAD + 2 * 512 + 16 * 16)
+            shared += 4 * (2 * 8 * MOST_UNITS + 1 + 2 * 4)
+            return attention.bind("attend", self.processors, 512, arguments, shared)
 
-        # By the number of planes: of a keyframe itself, or of two and one or two frames.
-        attends = [
-            {1: attend(shifted, 1, 0), 3: attend(shifted, 2, 1), 4: attend(shifted, 2, 2)}
-            for shifted in (0, 1)
-        ]
+        def attends(index):
+            """By the number of planes: a keyframe itself, or two and one or two frames."""
+            still, now, before = AREAS[index]
+            areas = (KEYFRAME,), (still, still, now), (still, still, now, before)
+            return {len(seen): attend(index % 2, seen) for seen in areas}
 
         def launches(index, layer):
             own, other = highest[index % 2], highest[1 - index % 2]
@@ -252,7 +313,7 @@ class FrameKernels:
                     "quantize_values", (count,), 32 * GROUPS,
                     (values, own, layer.value_weight, LATER, count),
                 ),
-                attend=attends[index % 2],
+                attend=attends(index),
                 rest=[
                     self._product("project", layer.output, out, (x, count)),
                     *(launch for first in range(0, count, part) for launch in feed_forward(first)),
@@ -264,6 +325,13 @@ class FrameKernels:
             k.bind("begin", (columns, rows), 128, (LATER, height, width, *start, x))
             for start in self.starts
         )
+        self.activations, pixels = [], height * width  # of a convolution's output
+        for layer, after in zip(self.encoders[0][-2::-1], self.encoders[0][:0:-1], strict=True):
+            pixels *= after.stride[0] * after.stride[1]
+            groups = layer.out_channels // 8
+            vectors = pixels * groups
+            arguments = LATER, layer.bias.float().contiguous(), groups, vectors
+            self.activations.insert(0, k.bind("activate", (-(-vectors // 1024),), 256, arguments))
         self._find_shift()
 
     def _product(self, name, weights, before, after, extra=0):
@@ -303,7 +371,6 @@ class FrameKernels:
 
     def _find_shift(self):
         height, width = self.grid
-        tokens = self.neutral.expand(1, height, width, DIM).permute(0, 3, 1, 2)
         keys = GROUPS * self.count * 16 * HEAD
 
         def set_shift(layer, plane):
@@ -315,13 +382,19 @@ class FrameKernels:
 
         for layer in self.layers:
             layer.shift.zero_()
-        self._prime(self._channels_last(tokens), set_shift)
+        self._prime(torch.zeros(height, width, DIM, dtype=torch.bfloat16, device=self.device), set_shift)
 
-    @staticmethod
-    def _channels_last(tokens):
-        if tokens.shape[0] != 1:
+    def _encode(self, layers, x):
+        """The output [height, width, DIM] of an encoder's convolutions, but for the last bias."""
+        if x.shape[0] != 1:
             raise ValueError("Tile attention processes one video at a time.")
-        return tokens[0].permute(1, 2, 0).to(torch.bfloat16).contiguous()
+        x = x.to(torch.bfloat16, memory_format=torch.channels_last)
+        for layer, activate in zip(layers, (*self.activations[: len(layers) - 1], None), strict=True):
+            x = torch.nn.functional.conv2d(x, layer.weight, None, layer.stride, layer.padding)
+            x = x.contiguous(memory_format=torch.channels_last)
+            if activate is not None:
+                activate(stream(), x)
+        return x[0].permute(1, 2, 0)
 
     def _prime(self, tokens, set_shift=None):
         at, planes = stream(), self._new_planes()
@@ -339,20 +412,19 @@ class FrameKernels:
                     launch(at)
         return planes
 
-    def prime(self, tokens):
-        """The KV planes of a keyframe, one for each layer, from the condition encoder's
-        projection [1, DIM, height, width]."""
-        self._prepare(*tokens.shape[-2:])
-        return self._prime(self._channels_last(tokens))
+    def prime(self, latent):
+        """The KV planes of a keyframe, one for each layer, from its latent [1, channels,
+        height, width]."""
+        self._prepare(*latent.shape[-2:])
+        return self._prime(self._encode(self.encoders[1], latent))
 
-    def frame(self, tokens, lr_frame, still, before, *, size, history_only=False):
-        """(the finished frame, cut to ``size`` in pixels, its KV planes) from the LR encoder's
-        last convolution [1, DIM, height, width] and the frame it read. ``still``: for each
-        layer, the planes of the two keyframes; ``before``: the previous frame's planes, or
-        None for each layer."""
-        self._prepare(*tokens.shape[-2:])
+    def frame(self, lr_frame, still, before, *, size, history_only=False):
+        """(the finished frame, cut to ``size`` in pixels, its KV planes) from the padded input
+        [1, 3, height, width]. ``still``: for each layer, the planes of the two keyframes;
+        ``before``: the previous frame's planes, or None for each layer."""
+        self._prepare(*(side * self.scale // 16 for side in lr_frame.shape[-2:]))
         at, planes = stream(), self._new_planes()
-        self.begin_video(at, self._channels_last(tokens))
+        self.begin_video(at, self._encode(self.encoders[0], lr_frame))
         for run, plane, keys, last in zip(self.launches, planes, still, before, strict=True):
             run.quantize(at)
             run.video(at, plane)

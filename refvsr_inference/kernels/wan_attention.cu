@@ -1,9 +1,9 @@
-// Added in this fork (2026-12-31). Licensed under the Apache License, Version 2.0,
+// Added in this fork (2026-12-31; its result as the rows of a product 2027-01-02). Licensed under the Apache License, Version 2.0,
 // like the rest of RelayVSR (see LICENSE).
 
-// Wan's spatial attention (layouts: wan.cu): the queries of a tile of 8 x 16 tokens read the same STRIP_ROWS x
-// STRIP_COLUMNS strips of keys in each frame. A query sees those of them that are in its own window,
-// WINDOW_ROWS x WINDOW_COLUMNS tokens around it and inside the frame.
+// Wan's spatial attention (layouts: wan.cu): the queries of a tile of 8 x 16 tokens read the same strips of keys
+// in each frame, the first ones of STRIP_ROWS x STRIP_COLUMNS around it. A query sees those of them that are in
+// its own window, WINDOW_ROWS x WINDOW_COLUMNS tokens around it and inside the frame.
 #define UNIT 4  // strips whose keys and values arrive together
 #define SLOT (2 * UNIT * STRIP_BYTES)
 #define SLOTS 3
@@ -11,12 +11,12 @@
 #define PAIRS (STRIP_ROWS * STRIP_COLUMNS / 2)
 #define LOG2_254 7.9886847f  // the highest weight: 255 could reach 256 with the rounding errors and become 0
 
-// PLANES: of one to four frames, the others null. OUT [H * W][HEADS][D] in INT8 with a scale for each token
-// and head, OUT_SCALE [H * W][HEADS].
-// STRIPS [tile][PAIRS]: pairs of neighbouring strips to read, the likely most important ones first: the
-// first strip | its row among those of the tile << 24 | the column of the pair << 28. SEEN [tile][warp]: which
-// of the pairs some of the 16 queries see (x, y & 255) and which of them all see whole (z, w & 255), the
-// first row (y) and column (w) of the tile's strips << 8, and the strip of the queries (row: y, column: w) << 20.
+// PLANES: of one to four frames, the others null. OUT: the rows of the next product, a step for each head.
+// READS: how many units of each frame, in bytes.
+// STRIPS [tile][1 + PAIRS]: how many pairs of neighbouring strips its queries see, and these, the likely most
+// important ones first: the first strip | its row among those of the area << 24 | the column of the pair << 28.
+// SEEN [tile][warp]: which of the pairs some of the 16 queries see (x, 24 bits of y) and which of them all see
+// whole (z, 24 bits of w), and the first strip of the tile (row: y >> 24, column: w >> 24).
 //
 // Two blocks stay on each processor and take a tile of one head after another; NEXT counts them (0 before
 // and after). A warp has 16 queries. While the warps work on a unit, the next one arrives; they do not wait
@@ -27,19 +27,18 @@
 // the rounding keeps the many small weights from vanishing.
 extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
        const uint4* __restrict__ Q, const float* __restrict__ Q_SCALE, const char* __restrict__ PLANE0, const char* __restrict__ PLANE1,
-       const char* __restrict__ PLANE2, const char* __restrict__ PLANE3, uint4* __restrict__ OUT, float* __restrict__ OUT_SCALE,
-       const int* __restrict__ STRIPS, const uint4* __restrict__ SEEN, int* NEXT, int tiles, int H, int W) {
+       const char* __restrict__ PLANE2, const char* __restrict__ PLANE3, char* __restrict__ OUT,
+       const int* __restrict__ STRIPS, const uint4* __restrict__ SEEN, int* NEXT, int reads, int tiles, int H, int W) {
     extern __shared__ __align__(128) char slots[];
     float4* scales = (float4*)(slots + SLOTS * SLOT);  // [slot][strip]
-    int* list = (int*)(scales + SLOTS * UNIT);         // [PAIRS]
-    int* item_ = list + PAIRS, *arrived = item_ + 1, *done = arrived + SLOTS;
+    int* list = (int*)(scales + SLOTS * UNIT);         // [1 + PAIRS]
+    int* item_ = list + 1 + PAIRS, *arrived = item_ + 1, *done = arrived + SLOTS;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, j = lane & 3, r = lane >> 2;
     const unsigned slots_at = shared_address(slots), scales_at = shared_address(scales);
     // For load_matrix: 16 keys with 32 bytes of their channels, and 16 channels with the 32 keys of two strips.
     // The values stay in lines of 128 bytes, as in the plane: scattered over the rows they arrive 2 times slower.
     const unsigned mine = place((lane & 7) + (lane >> 4) * 8, (lane >> 3) & 1), mine_values = (lane >> 3 & 1) * STRIP_BYTES + ((lane & 7) + (lane >> 4) * 8) * 16;
-    const int count = (H + 3) / 4 * ((W + 3) / 4), seen_rows = min(H, WINDOW_ROWS), seen_columns = min(W, WINDOW_COLUMNS), each = PAIRS / 2;
-    const int units = each * (PLANE3 ? 4 : PLANE2 ? 3 : PLANE1 ? 2 : 1);
+    const int rows = (H + 3) / 4, columns = (W + 3) / 4, count = rows * columns, seen_rows = min(H, WINDOW_ROWS), seen_columns = min(W, WINDOW_COLUMNS);
     auto within = [](int v, int high) { return max(min(v, high), 0); };
     auto count_up = [&](int* counters, int unit) { KEEP_ORDER; if (lane == 0) atomicAdd(counters + unit % SLOTS, 1); };
     auto wait_for = [&](const int* counters, int unit) {
@@ -63,15 +62,20 @@ extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
             break;
         }
         const int head = item / tiles, tile = item % tiles;
-        if (tid < PAIRS) list[tid] = STRIPS[tile * PAIRS + tid];
+        if (tid <= PAIRS) list[tid] = STRIPS[tile * (1 + PAIRS) + tid];
         const uint4 seen = SEEN[tile * TILE_WARPS + warp];
-        const unsigned long long some = (unsigned long long)(seen.y & 255) << 32 | seen.x, whole = (unsigned long long)(seen.w & 255) << 32 | seen.z;
-        const int by = seen.y >> 20, bx = seen.w >> 20, y0 = seen.y >> 8 & 0xFFF, x0 = seen.w >> 8 & 0xFFF;
+        const unsigned long long some = (unsigned long long)(seen.y & 0xFFFFFF) << 32 | seen.x, whole = (unsigned long long)(seen.w & 0xFFFFFF) << 32 | seen.z;
+        const int ty = seen.y >> 24, tx = seen.w >> 24, by = ty + warp / 4, bx = tx + warp % 4;
+        const int y0 = within(ty - (STRIP_ROWS - 2) / 2, rows - STRIP_ROWS), x0 = within(tx - (STRIP_COLUMNS - 4) / 2, columns - STRIP_COLUMNS);
         const bool busy = some != 0;
         __syncthreads();
+        // The first unit of each plane, and how many there are.
+        const int most = (list[0] + 1) / 2, first1 = min(reads & 255, most), first2 = first1 + min(reads >> 8 & 255, most);
+        const int first3 = first2 + min(reads >> 16 & 255, most), units = first3 + min(reads >> 24 & 255, most);
+        auto first_of = [&](int unit) { return unit < first1 ? 0 : unit < first2 ? first1 : unit < first3 ? first2 : first3; };
         auto load = [&](int unit) {
-            const char* plane = unit < each ? PLANE0 : unit < 2 * each ? PLANE1 : unit < 3 * each ? PLANE2 : PLANE3;
-            const int p = tid >> 7, piece = tid & 127, strip = list[unit % each * 2 + p] & 0xFFFFFF;
+            const char* plane = unit < first1 ? PLANE0 : unit < first2 ? PLANE1 : unit < first3 ? PLANE2 : PLANE3;
+            const int p = tid >> 7, piece = tid & 127, strip = list[1 + (unit - first_of(unit)) * 2 + p] & 0xFFFFFF;
             const unsigned to = slots_at + unit % SLOTS * SLOT + p * 2 * STRIP_BYTES;
             const size_t from = (size_t)strip * STRIP_BYTES + piece * 16;
             const char* keys = keys_of(plane, count, head) + from, *values = values_of(plane, count, head) + from;
@@ -98,7 +102,7 @@ extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
         int total[16][4];
         float q_scale[2], weight[2] = {0.f, 0.f}, highest[2] = {-1e6f, -1e6f};
         if (busy) {
-            const size_t at = (size_t)head * count + by * ((W + 3) / 4) + bx;
+            const size_t at = (size_t)head * count + by * columns + bx;
             UNROLL for (int part = 0; part < 4; ++part) {
                 const uint4 q = Q[(at * 4 + part) * 32 + lane];
                 a[part][0] = q.x; a[part][1] = q.y; a[part][2] = q.z; a[part][3] = q.w;
@@ -109,7 +113,7 @@ extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
 
         // Half a unit: products with the 32 keys of two strips, softmax, products with their values.
         auto attend_half = [&](int unit, int half) {
-            const int which = unit % each * 2 + half;
+            const int which = (unit - first_of(unit)) * 2 + half;
             if (!(some >> which & 1)) return;
             const bool all = whole >> which & 1;
             const unsigned slot = slots_at + unit % SLOTS * SLOT + half * 2 * STRIP_BYTES;
@@ -122,7 +126,7 @@ extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
             }
             unsigned keep[2][2] = {{ALL_LANES, ALL_LANES}, {ALL_LANES, ALL_LANES}};  // the bytes of p that count
             if (!all) {
-                const int where = list[which];
+                const int where = list[1 + which];
                 const unsigned y = (in_rows >> (where >> 24 & 7) & 0x01010101) * 255, x = (in_columns >> (where >> 28) & 0x01010101) * 255;
                 UNROLL for (int h = 0; h < 2; ++h) UNROLL for (int q = 0; q < 2; ++q)
                     keep[h][q] = __byte_perm(y, y, h ? 0x3322 : 0x1100) & __byte_perm(x, x, q ? 0x3232 : 0x1010);
@@ -184,30 +188,16 @@ extern "C" __global__ __launch_bounds__(TILE_WARPS * 32, 2) void attend(
         if (busy) UNROLL for (int h = 0; h < 2; ++h) {
             const int y = 4 * by + r / 4 + 2 * h, x = 4 * bx + r % 4;
             const float all = sum_lanes(weight[h], 4);
-            int most = 1;
-            UNROLL for (int n = 0; n < 16; ++n) UNROLL for (int e = 0; e < 2; ++e) most = max(most, abs(total[n][2 * h + e]));
-            const float largest = over_lanes((float)most, 1, 4), inverse = 127.f / largest;
-            // From channels 8 n + 2 j + e to 32 j ... 32 j + 31: every lane has 8 bytes for each of the 4.
-            unsigned have[4][2], got[4][2];
-            UNROLL for (int k = 0; k < 4; ++k) UNROLL for (int i = 0; i < 2; ++i) {
-                const int n = 4 * k + 2 * i;
-                have[k][i] = bytes4(rounded((float)total[n][2 * h], inverse), rounded((float)total[n][2 * h + 1], inverse),
-                                    rounded((float)total[n + 1][2 * h], inverse), rounded((float)total[n + 1][2 * h + 1], inverse));
-            }
-            auto pick = [&](const unsigned (&v)[4][2], int k, int i) { return k & 2 ? (k & 1 ? v[3][i] : v[2][i]) : (k & 1 ? v[1][i] : v[0][i]); };
-            unsigned from[4][2];  // [distance]
-            UNROLL for (int d = 0; d < 4; ++d) UNROLL for (int i = 0; i < 2; ++i) {
-                const unsigned v = pick(have, j ^ d, i);
-                from[d][i] = d ? __shfl_xor_sync(ALL_LANES, v, d) : v;
-            }
-            UNROLL for (int k = 0; k < 4; ++k) UNROLL for (int i = 0; i < 2; ++i) got[k][i] = pick(from, j ^ k, i);
+            int high = 1;
+            UNROLL for (int n = 0; n < 16; ++n) UNROLL for (int e = 0; e < 2; ++e) high = max(high, abs(total[n][2 * h + e]));
+            const float largest = over_lanes((float)high, 1, 4), inverse = 127.f / largest;
+            Values v;
+            UNROLL for (int n = 0; n < 16; ++n) UNROLL for (int e = 0; e < 2; ++e) v[n][e] = (float)total[n][2 * h + e];
             if (x < W && y < H) {
-                const size_t token = (size_t)y * W + x;
-                UNROLL for (int i = 0; i < 2; ++i)
-                    OUT[(token * HEADS + head) * (D / 16) + 2 * j + i] = make_uint4(
-                        __byte_perm(got[0][i], got[1][i], 0x5410), __byte_perm(got[2][i], got[3][i], 0x5410),
-                        __byte_perm(got[0][i], got[1][i], 0x7632), __byte_perm(got[2][i], got[3][i], 0x7632));
-                if (j == 0) OUT_SCALE[token * HEADS + head] = largest / (127.f * all);
+                const int token = y * W + x, row = token % ROWS;
+                char* const step = OUT + ((size_t)(token / ROWS) * HEADS + head) * STEP_BYTES;
+                store_row(step, row, j, v, inverse);
+                if (j == 0) ((float*)(step + ROWS * 128))[row] = largest / (127.f * all);
             }
         }
         __syncthreads();  // before the counters start again

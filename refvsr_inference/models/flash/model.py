@@ -10,7 +10,8 @@
 # inside its product; a window can continue the last one's video history
 # (begin_stream's history), or decode the frame they share only for it (history_only).
 # 2026-12-31: tile attention runs the layers and the pixel head in kernels of its own,
-# for the keyframes too, and returns finished RGB (_frame_kernels.py).
+# for the keyframes too, and returns finished RGB (_frame_kernels.py). 2027-01-02: these
+# also do the encoders' work between the convolutions; the RoPE tables are made on the CPU.
 """FlashDecoder-style streaming VSR with configurable persistent conditions."""
 
 from __future__ import annotations
@@ -999,7 +1000,8 @@ class FlashVSRConditionNet(nn.Module):
         self.encoder_downsample_factor = 16 // upscale_factor
         self.pixel_shuffle_factor = self.encoder_downsample_factor * upscale_factor
 
-        rope = _RotaryEmbedding3D(theta=rope_theta)
+        with torch.device("cpu"):  # its tables are not in the checkpoint
+            rope = _RotaryEmbedding3D(theta=rope_theta)
         head_dim = dim // num_heads
         if head_dim != rope.head_dim:
             raise ValueError(
@@ -1181,7 +1183,7 @@ class FlashVSRConditionNet(nn.Module):
         if latent.ndim != 4 or latent.shape[1] != self.condition_channels:
             raise ValueError("Expected endpoint latent [B,condition_channels,H,W].")
         if self._frame_kernels is not None:
-            caches = self._frame_kernels.prime(self.condition_encoder.projection(latent))
+            caches = self._frame_kernels.prime(latent)
         else:
             _, caches = self._prime_start_condition(
                 latent, height=latent.shape[-2], width=latent.shape[-1]
@@ -1449,8 +1451,7 @@ class FlashVSRConditionNet(nn.Module):
             size = height * self.upscale_factor, width * self.upscale_factor
         if self._frame_kernels is not None:
             output, video_caches = self._frame_kernels.frame(
-                self.lr_encoder.layers(lr_frame), lr_frame, condition_caches, state.video,
-                size=size, history_only=history_only,
+                lr_frame, condition_caches, state.video, size=size, history_only=history_only
             )
         elif self._graph_ready(lr_frame, state, tokens, state_end_condition_keep_mask):
             _, key_rope = self.backbone._build_video_rope(

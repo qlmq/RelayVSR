@@ -1,6 +1,6 @@
 # Added in this fork (2026-12-20; mixed dtypes and buffers 2026-12-21; what other programs
-# use 2026-12-31). Licensed under the Apache License, Version 2.0, like the rest of
-# RelayVSR (see LICENSE).
+# use 2026-12-31; blocks added one by one 2027-01-02). Licensed under the Apache License,
+# Version 2.0, like the rest of RelayVSR (see LICENSE).
 """Stream transformer blocks' weights (and KV caches) from pinned CPU memory.
 
 Wan's 30 blocks hold 9.2 GiB of bf16 weights but run only on keyframes, so
@@ -53,18 +53,16 @@ def _cache_argument(args, kwargs):
 
 
 class BlockStreamer:
-    """Keeps the weights of ``blocks[i]`` for ``i in streamed`` in pinned CPU
-    memory and loads each into a GPU slot just before its forward; for ``i in
-    kv_streamed`` (a subset) its WanSelfAttentionKVCache storage as well.
+    """Keeps the weights of the ``streamed`` blocks (indices) in pinned CPU memory and
+    loads each into a GPU slot just before its forward; for those in ``kv_streamed`` (a
+    subset) its WanSelfAttentionKVCache storage as well. ``add`` each of them once.
 
-    The blocks' parameters and buffers must already be on the CPU in their
-    final dtypes (they may differ: INT8 weights with FP32 scales). Each
-    block's tensors are packed, as bytes, into one pinned buffer, so a load
-    is a single copy. While not loaded, a block's tensors point at that
-    pinned buffer.
+    Each block's tensors are packed, as bytes, into one pinned buffer, so a load
+    is a single copy (their dtypes may differ: INT8 weights with FP32 scales).
+    While not loaded, a block's tensors point at that pinned buffer.
     """
 
-    def __init__(self, blocks, streamed, device, kv_streamed=()):
+    def __init__(self, streamed, device, kv_streamed=()):
         self.device = torch.device(device)
         self.order = sorted(streamed)
         self.kv_streamed = set(kv_streamed)
@@ -72,24 +70,8 @@ class BlockStreamer:
             raise ValueError("Nothing to stream.")
         if not self.kv_streamed <= set(self.order):
             raise ValueError("KV caches are streamed only for streamed blocks.")
-        self.blocks = blocks
         self.layouts, self.host = {}, {}
-        for index in self.order:
-            tensors = [*blocks[index].parameters(), *blocks[index].buffers()]
-            if any(t.device.type != "cpu" for t in tensors):
-                raise ValueError("Streamed blocks must start on the CPU.")
-            layout, offset = [], 0
-            for tensor in tensors:
-                size = tensor.numel() * tensor.element_size()
-                layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
-                offset += -(-size // _ALIGN) * _ALIGN
-            flat = pinned_empty(offset)
-            for tensor, start, size, _, _ in layout:
-                flat[start : start + size].copy_(tensor.data.reshape(-1).view(torch.uint8))
-            self.layouts[index], self.host[index] = layout, flat
-            self._point(index, flat)
-        size = max(flat.numel() for flat in self.host.values())
-        self.slots = [torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(2)]
+        self.slots = None  # on the GPU, once every block is here
         self.copy_stream = torch.cuda.Stream(self.device)
         self.slot_free = [torch.cuda.Event(), torch.cuda.Event()]
         for event in self.slot_free:
@@ -101,13 +83,26 @@ class BlockStreamer:
         self.kv_cache, self.kv_host = {}, {}
         self.kv_slots = None
         self.next = {index: self.order[(k + 1) % len(self.order)] for k, index in enumerate(self.order)}
-        self.handles = []
-        for index in self.order:
-            block = blocks[index]
-            self.handles.append(
-                block.register_forward_pre_hook(self._before(index), with_kwargs=True)
-            )
-            self.handles.append(block.register_forward_hook(self._after(index), with_kwargs=True))
+
+    def add(self, index, block):
+        """Take over the tensors of a block, which have their final dtypes."""
+        layout, offset = [], 0
+        for tensor in (*block.parameters(), *block.buffers()):
+            size = tensor.numel() * tensor.element_size()
+            layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
+            offset += -(-size // _ALIGN) * _ALIGN
+        flat = pinned_empty(offset)
+        for tensor, start, size, _, _ in layout:
+            source = tensor.data.reshape(-1).view(torch.uint8)
+            flat[start : start + size].copy_(source, non_blocking=True)
+        torch.cuda.current_stream(self.device).synchronize()
+        self.layouts[index], self.host[index] = layout, flat
+        self._point(index, flat)
+        block.register_forward_pre_hook(self._before(index), with_kwargs=True)
+        block.register_forward_hook(self._after(index), with_kwargs=True)
+        if len(self.host) == len(self.order):
+            size = max(flat.numel() for flat in self.host.values())
+            self.slots = [torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(2)]
 
     def _point(self, index, storage):
         for tensor, offset, size, dtype, shape in self.layouts[index]:

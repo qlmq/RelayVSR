@@ -36,8 +36,9 @@ This creates `.venv` in the repository root with exactly the versions in
   spatial attention kernels need it on CUDA. The kernels of the `tile` attention
   ranges are CUDA C, compiled at the first run by the NVRTC library that comes with
   PyTorch: no compiler is needed, but an RTX 30 series GPU or later.
-- diffusers 0.43.0, PyAV 19 (PyAV 18 on Python 3.11), and the rest of the
-  dependencies in `pyproject.toml`.
+- PyAV 19 (PyAV 18 on Python 3.11), and the rest of the dependencies in
+  `pyproject.toml`. The original's diffusers and accelerate are no longer needed;
+  in an older environment the same command removes them.
 
 Activate it before running `inference.py`:
 

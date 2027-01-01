@@ -675,6 +675,6 @@ ground truth.
 The output differs from the original's PyTorch 2.10 environment by rounding
 only: about 60 dB PSNR on average (52–55 dB at worst) on 10-bit FFV1 output.
 The difference comes from PyTorch's own kernels: with diffusers 0.37.1 instead
-of 0.43.0 the output is bit-identical, as are the scheduler's values, the
-noise and PyAV 19's decoding. CUDA 13.2 and 13.5 builds of PyTorch 2.16 give
-bit-identical output.
+of 0.43.0, which Wan still used then, the output was bit-identical, as are the
+scheduler's values, the noise and PyAV 19's decoding. CUDA 13.2 and 13.5 builds
+of PyTorch 2.16 give bit-identical output.
